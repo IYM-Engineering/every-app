@@ -6,6 +6,10 @@ import {
   RESOURCE_SEPARATOR,
   type Resources,
 } from "@every-app/perimeter/manifest";
+import {
+  BUILD_SENTINEL,
+  resourceSentinel,
+} from "@every-app/sdk/cloudflare/sentinel";
 import type { InstallTarget } from "./config";
 import { InstallationError } from "./error";
 type Binding = Record<string, unknown> & { type?: string };
@@ -62,6 +66,7 @@ const ALLOWED_BINDINGS = new Set([
   "secrets-store-secret",
   "analytics-engine-dataset",
   "artifacts",
+  "pipeline",
 ]);
 
 /**
@@ -189,7 +194,7 @@ export function appPolicyProblems(
     problems.push(`its name is "${config.name}", not "${workerName}"`);
   }
   problems.push(
-    ...privacyProblems(config),
+    ...workerConfigProblems(config),
     ...queueTriggerProblems(config, inputs),
   );
 
@@ -239,7 +244,7 @@ export function helperPolicyProblems(
     problems.push(`its name is "${config.name}", not "${helperName}"`);
   }
   problems.push(
-    ...privacyProblems(config),
+    ...workerConfigProblems(config),
     ...queueTriggerProblems(config, inputs),
     ...bindingProblems(config.env ?? {}, inputs, (name, binding) =>
       isGatewayBinding(name, binding, inputs.gatewayWorker),
@@ -250,9 +255,11 @@ export function helperPolicyProblems(
   return problems;
 }
 
-/** Reached only through the gateway: no public URL, domain or route. */
-function privacyProblems(config: BuiltWorkerConfig): string[] {
+/** Restrictions shared by the app and every helper Worker. */
+function workerConfigProblems(config: BuiltWorkerConfig): string[] {
   const problems: string[] = [];
+  // cf can read local files or replace the bindings checked below through this field.
+  if (Object.hasOwn(config, "unsafe")) problems.push("it sets unsafe");
   if (config.workersDev !== false) problems.push("workersDev isn't false");
   if (config.previewUrls !== false) problems.push("previewUrls isn't false");
   if (config.domains?.length) {
@@ -330,6 +337,7 @@ function bindingProblems(
   const vectorizeIndexes = new Set(
     Object.values(resources.vectorize ?? {}).map((index) => index.name),
   );
+  const pipelines = resources.pipelines ?? {};
   // The manifest's buckets, when it declares any; otherwise any bucket
   // named after the app's Worker (one bound by hand in cloudflare.config.ts).
   const buckets = Object.values(resources.r2 ?? {}).map(
@@ -395,6 +403,17 @@ function bindingProblems(
           );
         }
         break;
+      case "pipeline": {
+        const pipeline = Object.hasOwn(pipelines, name)
+          ? pipelines[name]
+          : undefined;
+        if (!pipeline || binding["streamId"] !== pipeline.streamId) {
+          problems.push(
+            `${name} is Pipelines stream "${String(binding["streamId"])}", which isn't the one the deploy provisioned for a binding in resources.pipelines`,
+          );
+        }
+        break;
+      }
       // An index holds the vectors of whoever wrote them: only the app's own.
       case "vectorize":
         if (!vectorizeIndexes.has(String(binding["name"]))) {
@@ -494,8 +513,12 @@ function bindingProblems(
       }
       case "r2": {
         const bucket = String(binding["name"] ?? "");
+        const olderPlaceholder =
+          workerName === BUILD_SENTINEL.workerName &&
+          Object.hasOwn(resources.r2 ?? {}, name) &&
+          bucket === resourceSentinel(name);
         if (buckets.length > 0) {
-          if (!buckets.includes(bucket)) {
+          if (!buckets.includes(bucket) && !olderPlaceholder) {
             problems.push(
               `${name} is bucket "${bucket}", which isn't one of the app's buckets in resources.r2 (${buckets.join(", ")})`,
             );

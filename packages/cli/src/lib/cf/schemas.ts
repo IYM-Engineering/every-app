@@ -26,6 +26,14 @@ export const CfWhoamiOutput = z.looseObject({
   accounts: z
     .array(z.looseObject({ id: z.string(), name: z.string().nullish() }))
     .nullish(),
+  /** Active cf auth profile: `{ name: "default", source: "default" }` unless a named profile is active. */
+  profile: z
+    .looseObject({
+      name: z.string(),
+      source: z.string().nullish(),
+      overridden: z.boolean().nullish(),
+    })
+    .nullish(),
 });
 export type CfWhoami = z.infer<typeof CfWhoamiOutput>;
 
@@ -179,6 +187,7 @@ export const DnsRecordListOutput = z.array(
     name: z.string(),
     type: z.string(),
     content: z.string().nullish(),
+    proxied: z.boolean().nullish(),
   }),
 );
 
@@ -237,6 +246,7 @@ export const HyperdriveConfigOutput = z.looseObject({
     .nullish(),
   // TODO(integration): PR 5 (port/port-resources) reads caching to keep it off.
   caching: z.looseObject({ disabled: z.boolean().nullish() }).nullish(),
+  origin_connection_limit: z.number().nullish(),
 });
 export type HyperdriveConfig = z.infer<typeof HyperdriveConfigOutput>;
 export const HyperdriveConfigListOutput = z.array(HyperdriveConfigOutput);
@@ -345,3 +355,31 @@ const SecretsStoreSecretOutput = z.looseObject({
 });
 export type SecretsStoreSecret = z.infer<typeof SecretsStoreSecretOutput>;
 export const SecretsStoreSecretListOutput = z.array(SecretsStoreSecretOutput);
+
+export const PipelineOutput = z.looseObject({ id: z.string(), name: z.string(), sql: z.string().nullish(), outdated: z.boolean().nullish() });
+
+export const PipelineStreamOutput = z.looseObject({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  schema: z
+    .looseObject({
+      fields: z.array(z.looseObject({ name: z.string(), type: z.string(), required: z.boolean().nullish() })).nullish(),
+    })
+    .nullish(),
+});
+
+export const PipelineSinkOutput = z.looseObject({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  config: z
+    .looseObject({
+      bucket: z.string().nullish(),
+      namespace: z.string().nullish(),
+      table_name: z.string().nullish(),
+      rolling_policy: z
+        .looseObject({ interval_seconds: z.number().nullish(), file_size_bytes: z.number().nullish() })
+        .nullish(),
+    })
+    .nullish(),
+  format: z.looseObject({ row_group_bytes: z.number().nullish() }).nullish(),
+});

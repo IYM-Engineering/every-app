@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 /**
- * Your connections → Accounts rendered for real with the server functions
+ * Settings → Linked accounts rendered for real with the server functions
  * mocked: one row per connection with its provider and account, what it
  * lets apps do in a few words, and the apps allowed to use it where that
  * says something; a status only on a row that needs something; one app's
@@ -10,10 +10,9 @@
  * app needs it, and in every row's menu as a fresh grant; the ones that
  * need reconnecting first; an app's MCP server named after the app; every
  * scope in the details behind the row; no Connect button, no organization
- * connect, no background; no token is ever on the page. Under them,
- * native apps in "Apps on your devices" with the one app each opens,
- * signed out by revoking that connection by id; the section is absent
- * until there is one. A connection made through Composio is a row like
+ * connect, no background; no token is ever on the page.
+ * Settings → Devices lists native apps and the app each opens.
+ * Signing out revokes the connection by id. A connection made through Composio is a row like
  * any other, with its services where another has scopes, and the person's
  * own Composio sits under the accounts (ComposioSection.test.tsx has the
  * linking).
@@ -24,6 +23,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
+  listMyAppToolGrants: vi.fn(),
+  revokeAppTool: vi.fn(),
   listMyConnections: vi.fn(),
   disconnectConnection: vi.fn(),
   removeConnectionApp: vi.fn(),
@@ -37,7 +38,16 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@tanstack/react-router", () => ({
   createFileRoute:
     () =>
-    (options: Record<string, unknown>): unknown => ({ options }),
+    (options: Record<string, unknown>): unknown => ({
+      options,
+    }),
+}));
+vi.mock("@/client/hooks/useAppLibrary", () => ({
+  useAppLibrary: () => ({ apps: [] }),
+}));
+vi.mock("@/serverFunctions/appToolConsent", () => ({
+  listMyAppToolGrants: mocks.listMyAppToolGrants,
+  revokeAppTool: mocks.revokeAppTool,
 }));
 vi.mock("@/serverFunctions/connections", () => ({
   listMyConnections: mocks.listMyConnections,
@@ -63,6 +73,7 @@ vi.mock("@/client/auth-client", () => ({
 vi.mock("sonner", () => ({ toast: mocks.toast }));
 
 import { Route } from "./accounts";
+import { DeviceApps } from "@/client/components/DeviceApps";
 
 const Page = (Route as unknown as { options: { component: ComponentType } })
   .options.component;
@@ -80,7 +91,7 @@ async function settle() {
   }
 }
 
-async function render() {
+async function render(View = Page) {
   await act(async () =>
     root.render(
       <QueryClientProvider
@@ -88,7 +99,7 @@ async function render() {
           new QueryClient({ defaultOptions: { queries: { retry: false } } })
         }
       >
-        <Page />
+        <View />
       </QueryClientProvider>,
     ),
   );
@@ -96,6 +107,7 @@ async function render() {
 }
 
 beforeEach(() => {
+  mocks.listMyAppToolGrants.mockResolvedValue({ grants: [] });
   mocks.listMyConnections.mockReset();
   mocks.disconnectConnection.mockReset();
   mocks.removeConnectionApp.mockReset();
@@ -233,7 +245,70 @@ async function confirm(label: string) {
   await settle();
 }
 
-describe("Connected accounts", () => {
+describe("App permissions", () => {
+  const apps = { fromApp: "signals", toApp: "mail" };
+  const names = { ...apps, fromName: "Sales", toName: "OpenMail" };
+  const tools = [
+    { tool: "get_status", title: "Check status", risk: "read", granted: false },
+    { tool: "send_email", title: "Send email", risk: "write", granted: false },
+    { tool: "list_drafts", title: "List drafts", risk: "read", granted: true },
+  ];
+  it("removes only the selected permission after confirming", async () => {
+    mocks.revokeAppTool.mockResolvedValue({ ok: true });
+    mocks.listMyAppToolGrants.mockResolvedValue({
+      grants: [
+        ...tools.map((item) => ({
+          ...names,
+          ...item,
+          id: "grant_" + item.tool,
+        })),
+        {
+          ...names,
+          ...tools[1],
+          fromApp: "workflows",
+          fromName: "Workflows",
+          id: "second_caller",
+        },
+        {
+          ...names,
+          ...tools[0],
+          toApp: "reports",
+          toName: "Reports",
+          id: "second_target",
+        },
+      ],
+    });
+    await render();
+    const permissions = section("App permissions")!;
+    expect(
+      [...permissions.querySelectorAll("h3 bdi")].map((el) => el.textContent),
+    ).toEqual(["OpenMail", "Reports"]);
+    const mail = permissions.querySelector('[aria-label="OpenMail"]')!;
+    const callers = [...mail.querySelectorAll<HTMLButtonElement>("h4 button")];
+    expect(callers.map((el) => el.querySelector("bdi")?.textContent)).toEqual([
+      "Sales",
+      "Workflows",
+    ]);
+    await act(async () => callers[0].click());
+    await settle();
+    expect(permissions.querySelectorAll('[aria-expanded="true"]')).toHaveLength(
+      1,
+    );
+    const remove = mail.querySelector<HTMLButtonElement>(
+      '[aria-label="Remove access to Send email for Sales in OpenMail"]',
+    )!;
+    await act(async () => remove.click());
+    await settle();
+    expect(mocks.revokeAppTool).not.toHaveBeenCalled();
+    await confirm("Remove access");
+    expect(mocks.revokeAppTool).toHaveBeenCalledTimes(1);
+    expect(mocks.revokeAppTool.mock.calls[0][0]).toEqual({
+      data: { id: "grant_send_email" },
+    });
+  });
+});
+
+describe("Accounts used by your apps", () => {
   it("lists each connection once on one line: its account, the apps that use it, and what it lets them do in plain words", async () => {
     await render();
     const titles = [...container.querySelectorAll("tbody tr")].map(
@@ -267,6 +342,47 @@ describe("Connected accounts", () => {
     ]);
     expect(body()).not.toContain("posthog MCP server");
     expect(body()).not.toContain("Used by PostHog");
+  });
+
+  it("places Used by in the card details row on mobile without adding a desktop table column", async () => {
+    await render();
+    expect(container.querySelectorAll("table thead th")).toHaveLength(5);
+    const cardFor = (title: string) =>
+      [
+        ...container.querySelectorAll<HTMLElement>(
+          '[data-slot="data-table-card"]',
+        ),
+      ].find(
+        (card) =>
+          card.querySelector('[data-slot="data-table-card-primary"] p span')
+            ?.textContent === title,
+      )!;
+    const detailTexts = (card: HTMLElement) =>
+      [...card.querySelectorAll('[data-slot="data-table-card-detail"]')]
+        .map((el) => el.textContent?.trim() ?? "")
+        .filter(Boolean);
+
+    const google = cardFor("Google Workspace");
+    expect(
+      google.querySelector('[data-slot="data-table-card-primary"]')
+        ?.textContent,
+    ).toBe("Google Workspaceada@acme.com");
+    expect(detailTexts(google)).toContain("Used byOpenMail and OpenSEO");
+
+    const github = cardFor("GitHub");
+    expect(
+      github.querySelector('[data-slot="data-table-card-primary"]')
+        ?.textContent,
+    ).toBe("GitHubExpiredada");
+    expect(detailTexts(github)).toContain("No app uses it yet");
+
+    const posthog = cardFor("PostHog");
+    expect(
+      detailTexts(posthog).some(
+        (text) =>
+          text.startsWith("Used by") || text.includes("No app uses it yet"),
+      ),
+    ).toBe(false);
   });
 
   it("opens an account's details from its row: every scope, and each app with the button that takes its access away", async () => {
@@ -358,8 +474,8 @@ describe("Connected accounts", () => {
   it("says so when there is nothing connected", async () => {
     mocks.listMyConnections.mockResolvedValue({ connections: [] });
     await render();
-    expect(body()).toContain("No connected accounts yet");
-    expect(body()).toContain("Connect one from inside an app.");
+    expect(body()).toContain("No linked accounts yet");
+    expect(body()).toContain("Link an account from inside an app.");
   });
 });
 
@@ -459,7 +575,7 @@ describe("the person's own Composio", () => {
     ).toEqual(["Unlink"]);
     expect(container.querySelectorAll("tbody tr")).toHaveLength(3);
     expect(
-      section("Connected accounts")!.compareDocumentPosition(composio) &
+      section("Accounts used by your apps")!.compareDocumentPosition(composio) &
         Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
   });
@@ -505,11 +621,11 @@ function section(title: string): HTMLElement | null {
 }
 
 describe("Apps on your devices", () => {
-  it("lists native apps under the accounts, with the app each opens, and no AI apps", async () => {
+  it("lists native apps on their own page, with the app each opens, and no AI apps", async () => {
     mocks.listMyMcpConnections.mockResolvedValue({
       connections: [CLAUDE, OPENZEN],
     });
-    await render();
+    await render(DeviceApps);
     const devices = section("Apps on your devices");
     expect(devices).not.toBeNull();
     const text = devices!.textContent ?? "";
@@ -521,15 +637,15 @@ describe("Apps on your devices", () => {
     expect(body()).not.toContain("Claude");
   });
 
-  it("is absent until a native app has signed in", async () => {
+  it("explains the empty state until a native app has signed in", async () => {
     mocks.listMyMcpConnections.mockResolvedValue({ connections: [CLAUDE] });
-    await render();
-    expect(section("Apps on your devices")).toBeNull();
+    await render(DeviceApps);
+    expect(body()).toContain("No apps signed in yet");
   });
 
   it("signs a native app out by revoking its connection", async () => {
     mocks.listMyMcpConnections.mockResolvedValue({ connections: [OPENZEN] });
-    await render();
+    await render(DeviceApps);
     await pressRowAction("OpenZen for Mac", "Sign out");
     expect(body()).toContain("Sign OpenZen for Mac out?");
     await confirm("Sign out");

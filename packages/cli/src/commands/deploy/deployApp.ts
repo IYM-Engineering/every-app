@@ -44,9 +44,7 @@
  * lib/app/release.ts) the pipeline is the same with the extracted release
  * as the Build Output root and its manifest as the app's: nothing is
  * installed or built, and the schema check is left to the publisher's
- * build, which ran it when it packed the release. Its D1 migrations come
- * from the release's migrations/; Postgres migrations need the app's
- * source (drizzle-kit, Prisma), so a release with them is refused.
+ * build, which ran it when it packed the release.
  *
  * A new hostname is checked (DNS records that answer it, the zone's room)
  * right after registering, before anything is created or uploaded.
@@ -54,6 +52,9 @@
  * the gateway. The gateway takes the app's agent tools itself, on first use
  * and whenever the app's version changes.
  */
+import { prepareBasinToken } from "@/lib/app/basin";
+import { pipelinesNeedingToken, revokeSinkTokens } from "@/lib/app/pipelineCleanup";
+import { enableCatalog } from "@/lib/cf/basin";
 import { installApp } from "@every-app/perimeter/install";
 import path from "node:path";
 import { cliVersion } from "@/lib/version";
@@ -84,7 +85,7 @@ import {
   MISSING_CLOUDFLARE_CONFIG,
   readCloudflareConfig,
 } from "@/lib/app/cloudflareConfig";
-import type { InstallTarget } from "@every-app/perimeter/install";
+import type { InstallTarget, OwnedResource } from "@every-app/perimeter/install";
 import {
   APP_SECRETS_FILE,
   POSTGRES_URL_VARIABLE,
@@ -93,7 +94,12 @@ import {
 } from "@/lib/app/deploySecrets";
 import { readBuildOutput, writeBuildOutput } from "@/lib/app/policy";
 import { publicRoutesOf, type PublicRouteSummary } from "@/lib/app/publicRoutes";
-import { describeAppOrigin, type AppRelease } from "@/lib/app/release";
+import {
+  checkReleaseMigrations,
+  describeAppOrigin,
+  releaseDrizzleMigrationsTable,
+  type AppRelease,
+} from "@/lib/app/release";
 import { recordUploadedVersion } from "@/lib/app/ownership";
 import { resourceInstaller } from "@/lib/app/resources";
 import {
@@ -112,12 +118,11 @@ import { isCfError } from "@/lib/cf/errors";
 import type { CfRunner } from "@/lib/cf/runner";
 import { listWorkerSecrets } from "@/lib/cf/secrets";
 import { deleteWorkflowIfExists, getWorkflow } from "@/lib/cf/workflows";
-import { isOneLabelBelow } from "@/lib/domains/hostnames";
-import { preflightAppHost } from "@/lib/domains/preflight";
-import { afterMigration, EveryAppError, type Rollback } from "@/lib/errors";
+import { checkAppHost } from "@/lib/domains/preflight";
+import { afterMigration, errorMessage, EveryAppError, type Rollback } from "@/lib/errors";
 import { directoryExists } from "@/lib/file-operations";
 import { connectToGateway } from "@/lib/gateway/connect";
-import type { InstallRecord } from "@/lib/gateway/install";
+import { appAddressUpdateRequired, type InstallRecord } from "@/lib/gateway/install";
 import { acquireAppLease, LeasePurpose } from "@/lib/gateway/lease";
 import { composioOrganizations, gatewayRegistry, readUploadedClients, registerPresetProviders } from "@/lib/gateway/providers";
 import {
@@ -132,9 +137,8 @@ import {
   describeRename,
   finishMoves,
   planRenameFor,
-  renameNeedsGateway,
+  changesPreviousHosts,
   syncPreviousIds,
-  unmovedPreviousIds,
   writeRename,
 } from "@/lib/gateway/rename";
 import type { PreviousIdRow, RenamePlan } from "@every-app/perimeter/registry";
@@ -144,6 +148,13 @@ import {
   resolveMigrationBinding,
   type EveryAppCliManifest,
 } from "@/lib/manifest";
+import {
+  applyDrizzlePostgresMigrations,
+  postgresConnectionUrl,
+  type DrizzleMigration,
+  type DrizzleMigrationsTable,
+  type PostgresConnector,
+} from "@/lib/migrations/drizzlePostgres";
 import type { MigrationCliRunner } from "@/lib/migrations/localCli";
 import { migratePostgres } from "@/lib/migrations/postgres";
 import { migratePrismaPostgres } from "@/lib/migrations/prisma";
@@ -161,6 +172,8 @@ import { installDependencies } from "@/lib/package-manager";
 import { warnSdkVersion } from "@/lib/app/sdkVersion";
 import { readBundledProviderSpecs, releasedProviderSpecs } from "@/lib/app/bundledProviders";
 import { registerBundledProviders } from "./steps/bundledProviders";
+import { approveAppTools } from "./steps/appTools";
+import { approvePipelines, pipelinesNotAllowed } from "./steps/pipelineAccess";
 
 interface DeployAppOptions {
   /** The app's directory; with `release`, where its secrets file is read. */
@@ -181,8 +194,6 @@ interface DeployAppOptions {
   allowDeleteDurableObjectData?: boolean;
   /** Delete the Workflows the app dropped, with their instances (`--allow-delete-workflows`). */
   allowDeleteWorkflows?: boolean;
-  /** Publish a new hostname over the DNS record that answers it (`--force-dns`). */
-  forceDns?: boolean;
   /**
    * Turn Email Routing on for the domains the app's inbound addresses name
    * that don't route mail yet, without asking (`--enable-email-routing`).
@@ -206,6 +217,10 @@ interface DeployAppOptions {
    * key will go to, so an agent's habitual `--yes` must not approve it.
    */
   registerProviders?: boolean;
+  /** The operator's approval digest for this app's tool requests on this Gateway. */
+  approveAppTools?: string;
+  /** `--allow-account-wide-key`: let the app's pipelines have their Cloudflare keys without asking; `--yes` doesn't. */
+  allowAccountWideKey?: boolean;
   /**
    * `--yes`: rename the app its `previousIds` names without asking
    * (docs/design/2026-11-app-rename.md). Unattended without it, a rename
@@ -226,6 +241,7 @@ interface DeployAppOptions {
   installDeps?: typeof installDependencies;
   /** Runs drizzle-kit for Postgres migrations (default: the app's own). */
   drizzleKit?: MigrationCliRunner;
+  postgres?: PostgresConnector;
   /** Runs the Prisma CLI for migrations.engine "prisma" (default: the app's own). */
   prisma?: MigrationCliRunner;
   reconcile?: ReconcileSeams;
@@ -281,7 +297,13 @@ async function deploySteps(
     release?.manifest ?? options.manifest ?? (await loadEveryAppManifest(cwd));
   // Where the Build Output and the migrations are.
   const root = release?.dir ?? cwd;
-  if (release) refuseReleaseMigrations(manifest);
+  const releaseFiles = release
+    ? await checkReleaseMigrations(manifest, path.resolve(root, migrationsDir(manifest)), () => releasePrismaRefused(manifest))
+    : null;
+  const releaseMigrations =
+    release && releaseFiles
+      ? { migrations: releaseFiles, migrationsTable: releaseDrizzleMigrationsTable(release) }
+      : null;
   // What reaches the app's Postgres database, checked before anything is created.
   const postgresMigrations = manifest.migrations?.dialect === "postgresql";
   const appSecrets: AppSecrets =
@@ -294,9 +316,15 @@ async function deploySteps(
     throw new EveryAppError(
       "POSTGRES_URL_MISSING",
       `${manifest.id} needs a Postgres URL to migrate its database\nFormat: postgres://<user>:<password>@<host>:<port>/<database>`,
-      { fix: `set ${POSTGRES_URL_VARIABLE} in ${APP_SECRETS_FILE}, then deploy again` },
+      release
+        ? {
+            fix: `set ${POSTGRES_URL_VARIABLE} in ${APP_SECRETS_FILE} in this directory`,
+            rerun: thisCommand(),
+          }
+        : { fix: `set ${POSTGRES_URL_VARIABLE} in ${APP_SECRETS_FILE}, then deploy again` },
     );
   }
+  if (releaseMigrations) postgresConnectionUrl(appSecrets[POSTGRES_URL_VARIABLE]!);
   // A release's Build Output is checked against the policy all the same.
   const cloudflareConfig = release ? null : await readCloudflareConfig(cwd);
   if (!release && !cloudflareConfig) {
@@ -314,6 +342,26 @@ async function deploySteps(
   // 1. The gateway, through the Cloudflare login: its account, D1 and
   // install. With none anywhere, `deploy` offers to install one first.
   const offer = options.offerInstall;
+  // Setup can write before connectToGateway returns. Ask once, and check
+  // that the Gateway found after setup is the one the operator approved.
+  let approvedGateway: string | undefined;
+  const reviewTools = async (gatewayUrl: string) => {
+    if (gatewayUrl === approvedGateway) return;
+    await approveAppTools({
+      manifest, gatewayUrl, out, interactive,
+      approval: options.approveAppTools,
+      confirm: options.confirm,
+    });
+    approvedGateway = gatewayUrl;
+  };
+  const pipelines = (manifest.resources?.pipelines ?? []).map((pipeline) => pipeline.name);
+  let pipelinesReviewed = options.allowAccountWideKey ?? false;
+  const allowedPipelines = new Set(options.allowAccountWideKey ? pipelines : []);
+  const reviewPipelines = async (needKey: string[], account: string | null) => {
+    await approvePipelines({ manifest, needKey, accountName: account, interactive, confirm: options.confirm });
+    pipelinesReviewed = true;
+    for (const binding of needKey) allowedPipelines.add(binding);
+  };
   // A Gateway installed on the way comes from where setup takes it (no install row yet).
   const setupGateway = gatewayFor(options.reconcile, null, out, options.verbose);
   out.emit({ type: "step", step: "app.connect", status: "start", message: "Finding your Gateway..." });
@@ -335,7 +383,10 @@ async function deploySteps(
                 accountId: options.accountId,
                 yes: offer.yes,
                 confirm: offer.confirm,
-                forceDns: options.forceDns,
+                beforeInstall: async (url) => {
+                  await reviewTools(url);
+                  if (!pipelinesReviewed) await reviewPipelines(pipelines, null);
+                },
                 verbose: options.verbose,
                 deps: {
                   ...setupDeps({ gateway: setupGateway, interactive }),
@@ -347,6 +398,28 @@ async function deploySteps(
         : undefined,
     });
   out.emit({ type: "step", step: "app.connect", status: "ok", data: { gatewayUrl } });
+  await reviewTools(gatewayUrl);
+  if (pipelines.length > 0 && !pipelinesReviewed) {
+    const existing = await findRegisteredApp(registry, manifest.id);
+    await reviewPipelines(
+      existing ? await pipelinesNeedingToken(cf, registry, existing.workerName, pipelines) : pipelines,
+      accountName,
+    );
+  }
+  out.emit({ type: "step", step: "app.prepare", status: "start", message: "Preparing your app" });
+  // Before provider registration, renames, or app writes. A code-only
+  // redeploy of an already bound and published app needs no Gateway upload.
+  if (!install.appWildcard) {
+    const app = await findRegisteredApp(registry, manifest.id);
+    if (
+      !app ||
+      !install.liveAppWorkers.includes(app.workerName) ||
+      !install.liveDomains.includes(app.hostname) ||
+      (await changesPreviousHosts(registry, app.id, manifest.previousIds))
+    ) {
+      throw appAddressUpdateRequired(install);
+    }
+  }
   // The providers the app bundles (`.everyapp/providers`, or a release's
   // `providers`), registered after one confirmation, before the manifest
   // is checked against the registry they join.
@@ -385,9 +458,8 @@ async function deploySteps(
   // (lib/gateway/liveRelease.ts). A deploy that will rebind refuses before
   // anything is written when it can't be had (GATEWAY_RELEASE_UNAVAILABLE).
   const gateway = gatewayFor(options.reconcile, install, out, options.verbose, { cf, names });
-  // A rename (`previousIds` names the app this one was): planned, checked
-  // against everything it needs (the Gateway's release, the new hostname),
-  // shown and confirmed before anything is registered; written before the
+  // A rename is checked against the new hostname, shown and confirmed
+  // before anything is registered. Write it before the
   // usual registration, which then finds the app under its new id.
   const { renamed, history, renamedHost } = await renameIfAsked({
     cf,
@@ -402,7 +474,6 @@ async function deploySteps(
     confirm: options.confirm,
     gatewayUrl,
     source: gateway.source,
-    forceDns: options.forceDns,
   });
   // A person's first line, before anything can stop the run: where this
   // goes, and whether the app has ever been live (a first deploy that
@@ -448,30 +519,9 @@ async function deploySteps(
       data: { appId: manifest.id, previousIds: history, newApp: true, gatewayUrl },
     });
   }
-  // A deploy that will bind the app, or publish its hostname, needs the
-  // live Gateway's release, and refuses before anything is registered when
-  // it can't be had; a redeploy of a bound, published app needs none. An
-  // app whose hostname the Gateway doesn't publish is one a rename left
-  // unfinished (an everyapp before the check above): the refusal says so.
-  const unbound = !registered || !install.liveAppWorkers.includes(registered.workerName);
-  const unpublished =
-    registered !== null &&
-    isOneLabelBelow(registered.hostname, install.appBaseDomain) &&
-    !install.liveDomains.includes(registered.hostname);
-  if (unbound || unpublished) {
-    try {
-      await gateway.source();
-    } catch (error) {
-      if (!registered || !unpublished || !isReleaseUnavailable(error)) throw error;
-      const unmoved = await unmovedPreviousIds(registry, registered.id);
-      if (unmoved.length === 0) throw error;
-      throw renameNeedsGateway(error, {
-        appId: manifest.id,
-        hostname: registered.hostname,
-        previousHostnames: unmoved.map((row) => row.hostname),
-      });
-    }
-  }
+  // Only a new binding needs the Gateway release. The wildcard already
+  // serves a renamed app, whose Worker and binding stay the same.
+  if (!registered || !install.liveAppWorkers.includes(registered.workerName)) await gateway.source();
   const identityKey = install.jwtPublicKey;
   if (!identityKey) {
     throw new EveryAppError(
@@ -503,7 +553,7 @@ async function deploySteps(
   // it; what the manifest opens to the internet it says every time; so
   // does the manifest's `ai.routes` (OpenAI paths beyond inference on the
   // Gateway's shared key: the manifest is their grant, so the deploy shows
-  // them).
+  // them). App tool grants are also shown on every deploy.
   const publicRoutes = publicRoutesOf(manifest);
   const aiRoutes = manifest.ai?.routes ?? [];
   out.emit({
@@ -522,6 +572,7 @@ async function deploySteps(
       hasOwner,
       publicRoutes,
       ...(aiRoutes.length > 0 ? { aiRoutes } : {}),
+      ...(manifest.apps ? { appTools: manifest.apps } : {}),
       scope: plan.app.scope,
       organizationId: organization.id,
       organizationName: organization.name,
@@ -530,31 +581,39 @@ async function deploySteps(
   });
 
   // A hostname the gateway doesn't serve yet is checked before anything is
-  // created or uploaded; the reconcile that publishes it checks again. One
-  // that isn't one label below the base is never published, so it is
-  // neither checked nor a reason to redeploy the gateway (said at the end).
-  const { outsideBase, newHost } =
-    renamedHost ??
-    (await preflightAppHost({
-      cf,
-      names,
-      out,
-      install,
-      hostname,
-      forceDns: options.forceDns,
-      cfAsks: interactive && out.verbose,
-    }));
+  // created or uploaded. One that isn't one label below the base is never
+  // served, so it is not checked (said at the end).
+  const { outsideBase, unchecked } =
+    renamedHost ?? (await checkAppHost({ cf, install, hostname, known: install.liveAppWorkers.includes(workerName) }));
+
+  if (unchecked) {
+    out.emit({
+      type: "warning",
+      code: "APP_DNS_UNCHECKED",
+      message: `Couldn't check whether a DNS record already answers ${hostname}\nThis login lacks DNS read access. A record at that name can prevent the app from opening.`,
+      data: { hostname, fix: `ask the zone owner to check ${hostname} or grant Zone → DNS → Read` },
+    });
+  }
 
   // 3. Everything that touches the app's Worker and data, one deploy at a time.
   const lease = await acquireAppLease(
     { db: registry, out },
     { workerName, appId: manifest.id, purpose: LeasePurpose.AppDeploy },
   );
+  let basin: Awaited<ReturnType<typeof prepareBasinToken>>;
+  let undeclaredSinkTokens: OwnedResource[] = [];
+  let uploadedApp = false;
   let versionId: string;
   let status: string;
   let next: DeployAppResult["next"];
   let previous: Awaited<ReturnType<typeof syncPreviousIds>>;
   try {
+    if ((await findRegisteredApp(registry, manifest.id))?.workerName !== workerName) {
+      throw new EveryAppError("APP_NOT_FOUND", `${manifest.id} was deleted or renamed while this deploy waited for it`, {
+        rerun: thisCommand(),
+        rerunNote: "to deploy it again",
+      });
+    }
     const replace = {
       question: "Replace the version that's serving?",
       effect: "Migrations run first.",
@@ -590,6 +649,10 @@ async function deploySteps(
         CLI,
         thisCommand: () => thisCommand(),
         resources: resourceInstaller,
+        enableCatalog: (bucket) => enableCatalog(cf, accountId, bucket),
+        allowSinkToken: (binding) => {
+          if (!allowedPipelines.has(binding)) throw pipelinesNotAllowed(manifest.id, [binding], accountName);
+        },
         email: emailInstaller,
         getWorkflow,
         deleteWorkflow: async (cf, name) => {
@@ -648,7 +711,18 @@ async function deploySteps(
         },
         replaceable: (worker) =>
           assertReplaceable({ cf, ...worker, interactive, confirm: options.confirm, change: replace }),
-        migrate: async (resources) => {
+        migrate: async (resources, owned) => {
+          // A prior upload may have gone live before its manifest was recorded.
+          // Use the installer's ledger read even when neither manifest names Basin.
+          const grants = owned.filter((row) => row.kind === "basin-token");
+          const declared = new Set((manifest.resources?.pipelines ?? []).map((pipeline) => pipeline.name));
+          undeclaredSinkTokens = owned.filter((row) => row.kind === "pipeline-token" && !declared.has(row.binding));
+          if (resources.catalog || grants.some((row) => row.resourceId)) {
+            basin = await prepareBasinToken(
+              { cf, db: registry, workerName }, accountId, manifest, resources.catalog?.bucket, grants,
+            );
+            await lease.check();
+          }
           migrated.rollback = await migrate({
             cf,
             out,
@@ -661,7 +735,9 @@ async function deploySteps(
             // A release isn't deployed from the app's directory.
             restoreCommand: `${CLI} db restore${release ? ` ${manifest.id}` : ""}`,
             appSecrets,
+            releaseMigrations,
             drizzleKit: options.drizzleKit,
+            postgres: options.postgres,
             prisma: options.prisma,
           });
         },
@@ -669,19 +745,25 @@ async function deploySteps(
           const uploaded = await cfDeploy({
             cf,
             cwd: root,
+            // A release is deployed with the CLI's own cf, which deploys
+            // the v1 Build Output opening it made; an app's own build, with
+            // the cf the app pins (lib/cf/bin.ts).
+            ...(release ? { cliCf: true } : {}),
             workerName: worker.workerName,
             ...(worker.helper ? { buildOutputWorker: worker.workerName } : {}),
             accountId,
             message: `everyapp ${cliVersion} ${manifest.id}${worker.helper ? ` ${worker.helper}` : ""}`,
-            secrets: { ...values },
+            secrets: { ...values, ...(!worker.helper && basin?.value ? { BASIN_TOKEN: basin.value } : {}) },
             interactive,
             attach: out.verbose,
             out,
             step: worker.helper ? "app.helper" : "app.upload",
             // Recorded at once, before the registry hears of it: a retry
             // must find this upload was everyapp's, however this run ends.
-            onUploaded: (uploadedVersion) =>
-              recordUploadedVersion(registry, workerName, uploadedVersion, worker.helper),
+            onUploaded: async (uploadedVersion) => {
+              if (!worker.helper) uploadedApp = true;
+              await recordUploadedVersion(registry, workerName, uploadedVersion, worker.helper);
+            },
           });
           return uploaded.versionId;
         },
@@ -690,6 +772,24 @@ async function deploySteps(
     ).catch((error: unknown) => {
       throw EveryAppError.fromInstallation(error);
     });
+    out.emit({ type: "step", step: "app.prepare", status: "ok" });
+    out.emit({ type: "step", step: "app.finish", status: "start", message: "Finishing your deploy" });
+    if (basin) {
+      await lease.check();
+      await basin.finish();
+    }
+    if (undeclaredSinkTokens.length > 0) {
+      const failed: Awaited<ReturnType<typeof revokeSinkTokens>> = [];
+      try {
+        for (const token of undeclaredSinkTokens) {
+          await lease.check();
+          failed.push(...(await revokeSinkTokens(cf, registry, workerName, [token])));
+        }
+      } finally {
+        warnUnrevokedSinkTokens(out, manifest.id, failed.filter((failure) => failure.live));
+      }
+      await lease.check();
+    }
     versionId = installed.versionId;
     next = installed.next;
     const { secretNames } = installed;
@@ -727,33 +827,40 @@ async function deploySteps(
       next,
       providers,
     });
+
+    // 4. Bind and publish under the gateway's lease, the app's still held: a
+    // delete in between would leave the Gateway binding a deleted app.
+    await bindIfNeeded({
+      cf,
+      db: registry,
+      databaseId,
+      names,
+      out,
+      accountId,
+      appId: manifest.id,
+      workerName,
+      interactive,
+      seams: { ...options.reconcile, openRelease: gateway.openRelease, source: gateway.source },
+      verb: LiveWaitVerb.Deploy,
+    });
   } finally {
-    await lease.release();
+    try {
+      if (!uploadedApp) await basin?.cancel();
+    } finally {
+      await lease.release();
+    }
   }
 
   // Hostnames the gateway publishes changed: the new one of a rename, or a
   // previous one that retired or came back.
   const hostsChanged = renamed !== null || previous.retire.length > 0 || previous.restore.length > 0;
 
-  // 4. Bind and publish under the gateway's lease, then go live.
-  await bindIfNeeded({
-    cf,
-    db: registry,
-    databaseId,
-    names,
-    out,
-    accountId,
-    appId: manifest.id,
-    workerName,
-    publishHost: newHost || hostsChanged,
-    interactive,
-    forceDns: options.forceDns,
-    seams: { ...options.reconcile, openRelease: gateway.openRelease, source: gateway.source },
-    verb: LiveWaitVerb.Deploy,
-  });
+  // Then go live.
   const url = `https://${hostname}`;
   // A hostname the gateway doesn't publish never answers.
   const wait = !outsideBase && (options.waitForLive ?? true);
+  out.emit({ type: "step", step: "app.finish", status: "ok" });
+  if (wait) out.emit({ type: "step", step: "app.live", status: "start", message: "Checking your app" });
   const live = await awaitLive({
     wait,
     db: registry,
@@ -772,9 +879,7 @@ async function deploySteps(
       ? "outside-base"
       : wait
         ? undefined
-        : newHost
-          ? "certificate"
-          : "first-visit";
+        : "first-visit";
     out.emit(
       status === "active" && !outsideBase
         ? { type: "step", step: "app.live", status: "ok", message: `${manifest.id} is live at ${url}.`, data: { hostname, url } }
@@ -866,12 +971,11 @@ async function renameIfAsked({
   confirm,
   gatewayUrl,
   source,
-  forceDns,
 }: {
   cf: CfRunner;
   registry: D1Database;
   manifest: EveryAppCliManifest;
-  install: Pick<InstallRecord, "appBaseDomain" | "liveDomains" | "zoneId" | "zoneName">;
+  install: Pick<InstallRecord, "appBaseDomain" | "liveDomains" | "liveAppWorkers" | "zoneId" | "zoneName">;
   names: GatewayNames;
   deployer: Deployer;
   out: EventSink;
@@ -879,14 +983,12 @@ async function renameIfAsked({
   yes?: boolean;
   confirm?: Confirm;
   gatewayUrl: string;
-  /** The live Gateway's release, which publishing the new hostname deploys again. */
   source: () => Promise<unknown>;
-  forceDns?: boolean;
 }): Promise<{
   renamed: RenamePlan | null;
   history: string[] | null;
   /** The new hostname's check, made before the rename was written. */
-  renamedHost: Awaited<ReturnType<typeof preflightAppHost>> | null;
+  renamedHost: Awaited<ReturnType<typeof checkAppHost>> | null;
 }> {
   const planned = await planRenameFor(registry, {
     manifest,
@@ -899,31 +1001,10 @@ async function renameIfAsked({
   const { plan, organization } = planned;
   const { from } = plan;
   if (plan.app.scope === "shared") await assertMayRenameShared(registry, deployer, organization);
-  // Everything the rename needs, before it is asked about or written: once
-  // the registry says the new id, the app's tile and tools follow it, so a
-  // deploy that then can't publish the new hostname leaves them pointing
-  // at a host that doesn't answer. Publishing redeploys the live Gateway,
-  // so its release must be obtainable, and the hostname must be free in DNS.
-  try {
-    await source();
-  } catch (error) {
-    if (!isReleaseUnavailable(error)) throw error;
-    throw renameNeedsGateway(error, {
-      appId: manifest.id,
-      hostname: plan.app.hostname!,
-      from: from.appSlug,
-      fromHostname: from.hostname,
-    });
-  }
-  const renamedHost = await preflightAppHost({
-    cf,
-    names,
-    out,
-    install,
-    hostname: plan.app.hostname!,
-    forceDns,
-    cfAsks: interactive && out.verbose,
-  });
+  // A prior interrupted deploy may still need to bind this Worker.
+  if (!install.liveAppWorkers.includes(plan.app.workerName!)) await source();
+  // The wildcard serves the new name unless an exact DNS record shadows it.
+  const renamedHost = await checkAppHost({ cf, install, hostname: plan.app.hostname!, known: false });
   const lines = describeRename(plan, plan.app.workerName!);
   const data = {
     from: from.appSlug,
@@ -965,9 +1046,6 @@ async function renameIfAsked({
   });
   return { renamed: plan, history: null, renamedHost };
 }
-
-const isReleaseUnavailable = (error: unknown): error is EveryAppError =>
-  error instanceof EveryAppError && error.code === "GATEWAY_RELEASE_UNAVAILABLE";
 
 /**
  * After the upload is recorded: the manifest's settings against the
@@ -1011,10 +1089,11 @@ async function warnIfNeedsSetup({
   if (!declaresSettings(manifest, providers)) {
     return appSetupFrom({ manifest, appId, gatewayNames: [], secretNames: [], lookup: providers }).setup;
   }
-  const gatewayNames = await listGatewaySecretNames(cf, gateway).catch(() => null);
-  const pasted = await readUploadedClients(db).catch(() => null);
-  // The organization's Composio switch, read only for an app it could serve a provider of.
-  const composio = listsComposioProvider(manifest) ? await composioOrganizations(db).catch(() => null) : new Set<string>();
+  const [gatewayNames, pasted, composio] = await Promise.all([
+    listGatewaySecretNames(cf, gateway).catch(() => null),
+    readUploadedClients(db).catch(() => null),
+    listsComposioProvider(manifest) ? composioOrganizations(db).catch(() => null) : new Set<string>(),
+  ]);
   const { setup } = appSetupFrom({
     manifest,
     appId,
@@ -1048,6 +1127,19 @@ async function warnIfNeedsSetup({
   });
   next.push({ command: setup.command.command, note: `asks for each; ${appId} opens once they are set` });
   return setup;
+}
+
+function warnUnrevokedSinkTokens(out: EventSink, appId: string, live: Array<{ id: string; error: unknown }>): void {
+  if (live.length === 0) return;
+  out.emit({
+    type: "warning",
+    code: "PIPELINE_TOKEN_NOT_REVOKED",
+    message: `${appId} is deployed, but ${live.length === 1 ? "a token of a pipeline it no longer declares" : `${live.length} tokens of pipelines it no longer declares`} couldn't be revoked, and may still be live\n${errorMessage(live[0]!.error)}`,
+    data: {
+      fix: "deploy again to revoke them, or revoke them in Cloudflare → Account API tokens",
+      tokens: live.map((revoke) => revoke.id),
+    },
+  });
 }
 
 /**
@@ -1100,17 +1192,11 @@ function checkCapabilitiesOffered(
   validateManifestStrict(manifest, { capabilities: providers });
 }
 
-/**
- * A release carries SQL migration files, which only the D1 migration
- * applies by itself: Postgres migrations run the app's own drizzle-kit or
- * Prisma CLI with its config, which a release doesn't have.
- */
-function refuseReleaseMigrations(manifest: EveryAppCliManifest): void {
-  if (manifest.migrations?.dialect !== "postgresql") return;
-  throw new EveryAppError(
+function releasePrismaRefused(manifest: EveryAppCliManifest): EveryAppError {
+  return new EveryAppError(
     "RELEASE_MIGRATIONS_UNSUPPORTED",
-    `${manifest.id} can't deploy from a release: its Postgres migrations need the source`,
-    { fix: `clone it, run pnpm install in it, then ${CLI} deploy from its directory` },
+    `${manifest.id} can't be installed from this release because it uses Prisma migrations`,
+    { fix: "ask the maintainer to publish a release with supported migrations" },
   );
 }
 
@@ -1126,7 +1212,9 @@ async function migrate({
   workerName,
   restoreCommand,
   appSecrets,
+  releaseMigrations,
   drizzleKit,
+  postgres,
   prisma,
 }: {
   cf: CfRunner;
@@ -1141,11 +1229,13 @@ async function migrate({
   /** How a person restores it. */
   restoreCommand: string;
   appSecrets: AppSecrets;
+  releaseMigrations: { migrations: readonly DrizzleMigration[]; migrationsTable: DrizzleMigrationsTable } | null;
   drizzleKit?: MigrationCliRunner;
+  postgres?: PostgresConnector;
   prisma?: MigrationCliRunner;
 }): Promise<Rollback | null> {
   if (manifest.migrations?.dialect === "postgresql") {
-    await migratePostgresDatabase({ out, cwd, manifest, appSecrets, drizzleKit, prisma });
+    await migratePostgresDatabase({ out, cwd, manifest, appSecrets, releaseMigrations, drizzleKit, postgres, prisma });
     return null;
   }
   const bindings = manifest.resources?.d1 ?? [];
@@ -1195,14 +1285,18 @@ async function migratePostgresDatabase({
   cwd,
   manifest,
   appSecrets,
+  releaseMigrations,
   drizzleKit,
+  postgres,
   prisma,
 }: {
   out: EventSink;
   cwd: string;
   manifest: EveryAppCliManifest;
   appSecrets: AppSecrets;
+  releaseMigrations: { migrations: readonly DrizzleMigration[]; migrationsTable: DrizzleMigrationsTable } | null;
   drizzleKit?: MigrationCliRunner;
+  postgres?: PostgresConnector;
   prisma?: MigrationCliRunner;
 }): Promise<void> {
   const engine = manifest.migrations?.engine === "prisma" ? "prisma" : "drizzle";
@@ -1224,6 +1318,23 @@ async function migratePostgresDatabase({
     databaseUrl: appSecrets[POSTGRES_URL_VARIABLE]!,
     config: manifest.migrations?.config,
   };
+  if (releaseMigrations) {
+    const { applied } = await applyDrizzlePostgresMigrations({
+      ...releaseMigrations,
+      databaseUrl: migration.databaseUrl,
+      ...(postgres ? { connect: postgres } : {}),
+    });
+    out.emit({
+      type: "step",
+      step: "app.migrations",
+      status: "ok",
+      message: applied.length > 0
+        ? `Applied ${applied.join(", ")} to the app's Postgres database.`
+        : "The app's Postgres database is up to date.",
+      data: { dialect: "postgresql", engine, applied },
+    });
+    return;
+  }
   // Prisma names the migrations it applied; drizzle-kit doesn't say.
   let applied: string[] | undefined;
   if (engine === "prisma") {

@@ -5,9 +5,14 @@ import {
   type FormEvent,
   type ReactNode,
 } from "react";
-import { ArrowLeftRight, BadgeCheck, CheckIcon } from "lucide-react";
+import {
+  ArrowsLeftRightIcon as ArrowLeftRight,
+  CheckIcon,
+  SealCheckIcon as BadgeCheck,
+} from "@phosphor-icons/react";
 import { cn } from "cn";
 import { CONSENT_FIELDS } from "@/schemas/consent-decision";
+import { BrandMark } from "@/client/components/BrandLink";
 import { Badge } from "@/client/components/ui/badge";
 import { Button, buttonVariants } from "@/client/components/ui/button";
 import { Card, CardContent } from "@/client/components/ui/card";
@@ -38,6 +43,15 @@ export function InitialsTile({
       )}
     >
       {initials(name)}
+    </div>
+  );
+}
+
+/** Center the whole lockup, whose own width is just the mark and name. */
+export function ConsentBrand() {
+  return (
+    <div className="flex justify-center [--o-brand-h:18px]">
+      <BrandMark />
     </div>
   );
 }
@@ -162,10 +176,12 @@ export function DecisionButtons({
   sentDecision,
   canAllow,
   denyLabel = "Deny",
+  allowLabel = "Allow",
 }: {
   sentDecision: string | null;
   canAllow: boolean;
   denyLabel?: string;
+  allowLabel?: string;
 }) {
   const sending = sentDecision !== null;
   // Not `disabled`: a submit button disabled while its form is being sent
@@ -196,14 +212,14 @@ export function DecisionButtons({
         {sentDecision === "approve" ? (
           <Spinner data-icon="inline-start" />
         ) : null}
-        Allow
+        {allowLabel}
       </button>
     </div>
   );
 }
 
 /**
- * Who is signed in, one centered line under the header, with the way to
+ * Who is signed in, with a separate line under the account to
  * switch accounts when there is one (behind Cloudflare Access there isn't:
  * the browser can only be the person Access says it is).
  */
@@ -219,8 +235,7 @@ export function SignedInRow({
       Signed in as{" "}
       <strong className="font-medium text-foreground">{email}</strong>
       {onSwitchAccount ? (
-        <>
-          {" · "}
+        <span className="mt-1 block">
           <Button
             type="button"
             variant="link"
@@ -229,7 +244,7 @@ export function SignedInRow({
           >
             Switch account
           </Button>
-        </>
+        </span>
       ) : null}
     </p>
   );
@@ -240,7 +255,8 @@ export function SignedInRow({
  * end, or a `control`. Every control in a box is the same width: its whole
  * column on a phone, 200px at the row's end from a tablet up. In a box too
  * narrow for a control beside its label (a small phone), the control goes
- * under it. `htmlFor` is the id of the control the label names.
+ * under it. Facts stack a little sooner so an account address can use
+ * the full row. `htmlFor` is the id of the control the label names.
  */
 export function ConsentRow({
   label,
@@ -257,7 +273,7 @@ export function ConsentRow({
     <div
       className={cn(
         "col-span-2 grid items-baseline gap-y-1.5",
-        control ? "@xs:grid-cols-subgrid" : "grid-cols-subgrid",
+        control ? "@xs:grid-cols-subgrid" : "@min-[22rem]:grid-cols-subgrid",
       )}
     >
       <dt className="text-muted-foreground">
@@ -266,7 +282,9 @@ export function ConsentRow({
       <dd
         className={cn(
           "min-w-0 font-medium",
-          control ? "sm:w-50 sm:justify-self-end" : "text-right wrap-anywhere",
+          control
+            ? "sm:w-50 sm:justify-self-end"
+            : "wrap-anywhere @min-[22rem]:text-right",
         )}
       >
         {children}
@@ -328,7 +346,7 @@ export function Segmented<TValue extends string>({
       {options.map((option) => (
         <label
           key={option.value}
-          className="flex cursor-pointer items-center justify-center rounded-md px-1 text-sm font-medium whitespace-nowrap text-muted-foreground transition-colors has-checked:bg-foreground/10 has-checked:text-foreground has-focus-visible:ring-3 has-focus-visible:ring-ring/50"
+          className="flex cursor-pointer items-center justify-center rounded-md px-1 text-sm font-medium whitespace-nowrap text-muted-foreground transition-colors has-checked:bg-foreground/10 has-checked:text-foreground has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-solid has-focus-visible:outline-(--o-focus)"
         >
           <input
             type="radio"
@@ -363,7 +381,7 @@ export function NativeCheckbox({
       <span className="relative grid size-4 shrink-0 place-items-center">
         <input
           type="checkbox"
-          className="peer size-4 cursor-pointer appearance-none rounded-[4px] border border-input outline-none transition-colors checked:border-primary checked:bg-primary focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed dark:bg-input/30 dark:checked:bg-primary"
+          className="peer size-4 cursor-pointer appearance-none rounded-[4px] border border-input outline-none transition-colors checked:border-primary checked:bg-primary focus-visible:border-ring focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-(--o-focus) disabled:cursor-not-allowed dark:bg-input/30 dark:checked:bg-primary"
           {...props}
         />
         <CheckIcon

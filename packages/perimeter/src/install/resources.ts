@@ -1,3 +1,4 @@
+import { r2BindingsOf } from "@every-app/sdk/cloudflare/sentinel";
 import {
   aiGatewayIdFor,
   artifactsNamespaceFor,
@@ -28,6 +29,7 @@ import {
   RESOURCE_LABELS,
   type OwnedResource,
 } from "./ownership";
+import { createPipelineProvisioner } from "./pipelines";
 import type {
   AiGateway,
   HyperdriveCaching,
@@ -215,7 +217,7 @@ export function createResourceProvisioner<CfRunner>(
     for (const binding of manifest.resources?.kv ?? []) {
       kv[binding] = { id: await provision("kv", binding) };
     }
-    const buckets = manifest.resources?.r2 ?? [];
+    const buckets = r2BindingsOf(manifest.resources?.r2);
     const r2 = buckets.length
       ? {
           r2: Object.fromEntries(
@@ -256,7 +258,11 @@ export function createResourceProvisioner<CfRunner>(
     );
     const hyperdrive: NonNullable<InstallTarget["resources"]["hyperdrive"]> =
       {};
-    for (const { name: binding, caching = "off" } of configs) {
+    for (const {
+      name: binding,
+      caching = "off",
+      originConnectionLimit,
+    } of configs) {
       hyperdrive[binding] = {
         id: await provisionHyperdrive({
           ...options,
@@ -266,6 +272,7 @@ export function createResourceProvisioner<CfRunner>(
           origin: origins.get(binding) ?? null,
           originVariables: hyperdriveOriginVariables(binding, configs.length),
           caching,
+          originConnectionLimit,
         }),
       };
     }
@@ -686,8 +693,8 @@ Creating ${missing.length === 1 ? "the secret" : "each secret"} in the store "${
    * (./resources.ts provisionOne) with three differences. One not recorded as
    * the app's is adopted when it connects to the origin in the app's secrets
    * file: whoever holds that URL holds the database already, so binding the
-   * config gives the app nothing more. A recorded one whose host, port,
-   * database or user differ from that origin is pointed at it. And its query
+   * config gives the app nothing more. A recorded one is sent that origin on
+   * every deploy, since Cloudflare never returns the password. And its query
    * caching is kept as the manifest says (`caching`, off by default): the
    * deploy creates it that way and turns it back if it changed.
    */
@@ -700,6 +707,7 @@ Creating ${missing.length === 1 ? "the secret" : "each secret"} in the store "${
       /** Where its origin may be set, the one to suggest first (hyperdriveOriginVariables). */
       originVariables: string[];
       caching: HyperdriveCaching;
+      originConnectionLimit: number | undefined;
     },
   ): Promise<string> {
     const {
@@ -712,6 +720,7 @@ Creating ${missing.length === 1 ? "the secret" : "each secret"} in the store "${
       origin,
       originVariables,
       caching,
+      originConnectionLimit,
     } = options;
     const { onRecreated, onChanged } = options;
     const { workerName } = registration;
@@ -725,15 +734,22 @@ Creating ${missing.length === 1 ? "the secret" : "each secret"} in the store "${
         entry.name === name,
     );
     const existing = await findHyperdrive(cf, name);
-    /** Point the app's config at `origin` and its caching, where either differs. */
+    /**
+     * Send the app's config `origin`, and its caching and origin connection
+     * limit where either differs.
+     */
     const reconcile = async (config: HyperdriveConfig) => {
       const repoint = origin !== null && !connectsTo(config, origin);
       const recache = !cachesAs(config, caching);
-      if (!repoint && !recache) return;
+      const relimit =
+        originConnectionLimit !== undefined &&
+        config.origin_connection_limit !== originConnectionLimit;
+      if (origin === null && !recache && !relimit) return;
       // A config that caches nothing says so with every change.
       await updateHyperdrive(cf, config.id, {
-        ...(repoint ? { origin } : {}),
+        ...(origin ? { origin } : {}),
         ...(recache || caching === "off" ? { caching } : {}),
+        ...(relimit ? { originConnectionLimit } : {}),
       });
       if (repoint) {
         onChanged?.(
@@ -745,6 +761,11 @@ Creating ${missing.length === 1 ? "the secret" : "each secret"} in the store "${
           caching === "off"
             ? `Turned off query caching on ${description} (Hyperdrive never invalidates a cached read when the app writes; caching: "default" in everyapp.config.ts turns it on).`
             : `Turned on Hyperdrive's query caching on ${description} (caching: "default").`,
+        );
+      }
+      if (relimit) {
+        onChanged?.(
+          `Set the origin connection limit of ${description} to ${originConnectionLimit} (originConnectionLimit).`,
         );
       }
     };
@@ -768,6 +789,7 @@ Creating ${missing.length === 1 ? "the secret" : "each secret"} in the store "${
       }
     } else if (existing) {
       if (origin && connectsTo(existing, origin)) {
+        await reconcile(existing);
         await recordOwnedResource(gatewayDb, workerName, {
           ...resource,
           resourceId: existing.id,
@@ -775,7 +797,6 @@ Creating ${missing.length === 1 ? "the secret" : "each secret"} in the store "${
         onChanged?.(
           `Adopted ${description}, which connects to the database in ${APP_SECRETS_FILE}.`,
         );
-        await reconcile(existing);
         return existing.id;
       }
       throw new EveryAppError(
@@ -802,7 +823,7 @@ Creating ${missing.length === 1 ? "the secret" : "each secret"} in the store "${
       );
     }
     return createClaimed(options, resource, () =>
-      createHyperdrive(cf, name, origin, caching),
+      createHyperdrive(cf, name, origin, caching, originConnectionLimit),
     );
   }
 
@@ -825,18 +846,18 @@ Creating ${missing.length === 1 ? "the secret" : "each secret"} in the store "${
   async function provisionOne(
     options: ProvisionOptions & {
       owned: OwnedResource[];
-      kind:
-        | "d1"
-        | "r2"
-        | "kv"
-        | "queue"
-        | "vectorize"
-        | "ai-gateway"
-        | "secrets-store-secret";
+      kind: OwnedResource["kind"];
       binding: string;
       name: string;
       find: (name: string) => Promise<string | null>;
       create: (name: string) => Promise<string>;
+      /**
+       * Whether what has the name now is what a stopped create would have
+       * made. Without it, a claim alone adopts it.
+       */
+      isOurs?: () => Promise<boolean>;
+      /** Whether a failed create surely made nothing, so its claim goes too. */
+      refused?: (error: unknown) => boolean;
     },
   ): Promise<string> {
     const {
@@ -848,6 +869,7 @@ Creating ${missing.length === 1 ? "the secret" : "each secret"} in the store "${
       name,
       find,
       create,
+      isOurs,
       onRecreated,
     } = options;
     const { workerName } = registration;
@@ -862,7 +884,7 @@ Creating ${missing.length === 1 ? "the secret" : "each secret"} in the store "${
       if (existing === recorded.resourceId) return existing;
       if (existing) throw replacedError(resource, recorded.resourceId);
       onRecreated?.(describeResource(resource), kind);
-    } else if (recorded) {
+    } else if (recorded && (!existing || !isOurs || (await isOurs()))) {
       // Claimed, then created, but the id never recorded: it's this one.
       if (existing) {
         await recordOwnedResource(gatewayDb, workerName, {
@@ -879,7 +901,12 @@ Creating ${missing.length === 1 ? "the secret" : "each secret"} in the store "${
       );
     }
 
-    return createClaimed(options, resource, () => create(name));
+    return createClaimed(
+      options,
+      resource,
+      () => create(name),
+      options.refused,
+    );
   }
 
   /**
@@ -890,6 +917,7 @@ Creating ${missing.length === 1 ? "the secret" : "each secret"} in the store "${
     { gatewayDb, registration, onCreated }: ProvisionOptions,
     resource: Omit<OwnedResource, "resourceId">,
     create: () => Promise<string>,
+    refused?: (error: unknown) => boolean,
   ): Promise<string> {
     const { workerName } = registration;
     await recordOwnedResource(gatewayDb, workerName, {
@@ -900,12 +928,15 @@ Creating ${missing.length === 1 ? "the secret" : "each secret"} in the store "${
     try {
       id = await create();
     } catch (error) {
-      if (isCfError(error, "already_exists")) {
-        // Someone else created it since the lookup: not ours.
+      const taken = isCfError(error, "already_exists");
+      if (taken || refused?.(error)) {
         await forgetOwnedResources(gatewayDb, workerName, {
           kind: resource.kind,
           binding: resource.binding,
         });
+      }
+      if (taken) {
+        // Someone else created it since the lookup: not ours.
         throw new EveryAppError(
           "RESOURCE_NAME_TAKEN",
           `${describeResource(resource)} was created by someone else while this deploy was creating it`,
@@ -980,5 +1011,27 @@ Creating ${missing.length === 1 ? "the secret" : "each secret"} in the store "${
     return created;
   }
 
-  return { claimAppWorker, provisionAppResources, ensureAppBuckets };
+  const pipelines = createPipelineProvisioner(operations, { provisionOne });
+
+  async function provisionPipelines(
+    options: ProvisionOptions & {
+      manifest: EveryAppCliManifest;
+      accountId: string;
+      allowSinkToken(binding: string): void;
+      catalog: NonNullable<InstallTarget["resources"]["catalog"]>;
+    },
+  ): Promise<InstallTarget["resources"]["pipelines"]> {
+    const owned = await readOwnedResources(
+      options.gatewayDb,
+      options.registration.workerName,
+    );
+    return pipelines.provisionPipelines({ ...options, owned });
+  }
+
+  return {
+    claimAppWorker,
+    provisionAppResources,
+    provisionPipelines,
+    ensureAppBuckets,
+  };
 }

@@ -1,7 +1,8 @@
 import { cn } from "cn";
-import { MessageSquareText, Mic, Square, Volume2 } from "lucide-react";
+import { ChatTextIcon, MicrophoneIcon, SpeakerHighIcon, StopIcon } from "@phosphor-icons/react";
 import { useEffect, useState } from "react";
 import { Button } from "../components/ui/button";
+import { useLive, type Live } from "../lib/live";
 import type { ChannelHealth, Levels, LiveRecording } from "../types";
 import { clock } from "./parts";
 
@@ -70,7 +71,7 @@ export function ChannelMeters({
         className="inline-flex items-center gap-1.5"
         title={`Your mic${micHealth === "ok" ? "" : ` (${healthLabel[micHealth]})`}`}
       >
-        <Mic
+        <MicrophoneIcon
           className={cn(
             "size-3.5 text-muted-foreground",
             micHealth === "error" && "text-destructive",
@@ -85,7 +86,7 @@ export function ChannelMeters({
         className="inline-flex items-center gap-1.5"
         title={`Call audio${systemHealth === "ok" ? "" : ` (${healthLabel[systemHealth]})`}`}
       >
-        <Volume2
+        <SpeakerHighIcon
           className={cn(
             "size-3.5 text-muted-foreground",
             systemHealth === "error" && "text-destructive",
@@ -102,15 +103,7 @@ export function ChannelMeters({
 }
 
 export function RecordDot({ className }: { className?: string }) {
-  return (
-    <span
-      aria-hidden
-      className={cn(
-        "record-pulse size-2 shrink-0 rounded-full bg-record",
-        className,
-      )}
-    />
-  );
+  return <span aria-hidden className={cn("record-pulse o-mac-rec-dot", className)} />;
 }
 
 /** Milliseconds since `startedAt`, ticking once a second. */
@@ -129,10 +122,29 @@ export function Elapsed({ ms, className }: { ms: number; className?: string }) {
   return <span className={cn("tabular-nums", className)}>{clock(ms)}</span>;
 }
 
+/** The timer: the only part of the bar drawn again each second. */
+function LiveElapsed({ ms, className }: { ms: Live<number>; className?: string }) {
+  return <Elapsed ms={useLive(ms)} className={className} />;
+}
+
+/** The meters: the only part of the bar drawn again at every level (ten a second). */
+function LiveMeters({ levels, recording }: { levels: Live<Levels>; recording: LiveRecording }) {
+  const { mic, system } = useLive(levels);
+  return (
+    <ChannelMeters
+      mic={mic}
+      system={system}
+      micHealth={recording.mic}
+      systemHealth={recording.system}
+      className="px-2"
+    />
+  );
+}
+
 export interface RecorderBarProps {
   recording: LiveRecording;
-  levels: Levels;
-  elapsedMs: number;
+  levels: Live<Levels>;
+  elapsedMs: Live<number>;
   /** Stop was pressed and the recording is finishing. */
   stopping?: boolean;
   onStop?: () => void;
@@ -163,13 +175,8 @@ export function RecorderBar({
   const summary = (
     <>
       <RecordDot />
-      {onOpen && (
-        <span className="max-w-[220px] truncate">{recording.title}</span>
-      )}
-      <Elapsed
-        ms={elapsedMs}
-        className={onOpen ? "font-normal text-muted-foreground" : undefined}
-      />
+      {onOpen && <span className="o-mac-recbar-title">{recording.title}</span>}
+      <LiveElapsed ms={elapsedMs} className="o-mac-recbar-time" />
     </>
   );
   return (
@@ -179,53 +186,36 @@ export function RecorderBar({
       role="group"
       aria-label="Recording"
       onClick={onOpen}
-      className={cn(
-        "pointer-events-auto flex items-center gap-1 rounded-full border border-border bg-popover/90 p-1 shadow-[0_6px_24px_-8px_rgb(0_0_0/0.18),0_1px_2px_rgb(0_0_0/0.06)] backdrop-blur-xl",
-        onOpen && "cursor-pointer",
-      )}
+      data-opens={onOpen ? "" : undefined}
+      className="o-mac-recbar o-lens"
     >
       {onOpen ? (
         <button
           type="button"
           title={`Go to ${recording.title}`}
-          className="flex h-8 min-w-0 cursor-pointer items-center gap-2 rounded-full pl-3 pr-1 text-[12px] font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+          className="o-mac-recbar-name"
         >
           {summary}
         </button>
       ) : (
-        <span className="flex items-center gap-2 pl-3 pr-1 text-[12px] font-medium">
-          {summary}
-        </span>
+        <span className="o-mac-recbar-name">{summary}</span>
       )}
-      <ChannelMeters
-        mic={levels.mic}
-        system={levels.system}
-        micHealth={recording.mic}
-        systemHealth={recording.system}
-        className="px-2"
-      />
-      <span className="mx-1 h-4 w-px bg-border" />
+      <LiveMeters levels={levels} recording={recording} />
+      <span className="o-bar-sep" aria-hidden />
       <Button
         variant="ghost"
-        size="sm"
         aria-pressed={transcriptOpen}
-        className={cn(
-          "h-8 rounded-full px-3",
-          transcriptOpen && "bg-foreground/[0.06]",
-        )}
         onClick={(event) => {
           event.stopPropagation();
           onTranscript?.();
         }}
       >
-        <MessageSquareText />
+        <ChatTextIcon />
         Transcript
       </Button>
       {stopping ? (
         <Button
-          variant="secondary"
-          size="sm"
-          className="h-8 rounded-full bg-foreground/[0.06] px-3"
+          variant="outline"
           pending
           onClick={(event) => event.stopPropagation()}
         >
@@ -233,15 +223,13 @@ export function RecorderBar({
         </Button>
       ) : (
         <Button
-          variant="secondary"
-          size="sm"
-          className="h-8 rounded-full bg-foreground/[0.06] px-3"
+          variant="outline"
           onClick={(event) => {
             event.stopPropagation();
             onStop?.();
           }}
         >
-          <Square className="size-3 fill-current" />
+          <StopIcon weight="fill" />
           Stop
         </Button>
       )}

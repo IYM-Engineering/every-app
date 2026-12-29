@@ -22,7 +22,7 @@
  * a hidden prompt, stdin when something is piped in, or `--from-env VAR`,
  * never the command line. `set` and `unset` change the live Worker and
  * never deploy: every target is checked first (each Worker serves a version
- * everyapp recorded), then one `cf workers secrets bulk` call per Worker
+ * everyapp recorded), then one `cf workers secrets bulk-edit` call per Worker
  * (the app's and each of its helpers', or the Gateway's) makes a new
  * version with the change, under the Worker's lease, and that version is
  * recorded as everyapp's own (the app's Worker record, or the install row's
@@ -70,6 +70,7 @@ import {
   type SettingValueRule,
 } from "@every-app/sdk/internal";
 import chalk from "chalk";
+import { oneOfStatus, reportOneOfGroups } from "@/lib/app/features";
 import { readOwnedResources, recordUploadedVersion } from "@/lib/app/ownership";
 import { assertAppSecretName } from "@/lib/app/secrets";
 import {
@@ -96,8 +97,8 @@ import { errorMessage, EveryAppError } from "@/lib/errors";
 import { connectToGateway, requestedGatewayUrl } from "@/lib/gateway/connect";
 import { readInstall, writeInstall, type InstallRecord } from "@/lib/gateway/install";
 import { acquireAppLease, acquireGatewayLease, LeasePurpose } from "@/lib/gateway/lease";
-import { bindProviderSettings, gatewayRegistry, providerRowsNaming } from "@/lib/gateway/providers";
-import { remoteMcpProviderUses } from "@/lib/gateway/remoteMcpApps";
+import { bindProviderSettings, gatewayRegistry, remoteMcpProviderUses, providerRowsNaming } from "@/lib/gateway/providers";
+
 import { operatorActor, queueEventFromCli } from "@/lib/gateway/events";
 import {
   findRegisteredApp,
@@ -281,7 +282,7 @@ function sayWhereKeysGo(
 /**
  * Set or remove Gateway settings from another command (`access setup`,
  * `access off`): the same lease, replaceable-version check, one
- * `cf workers secrets bulk` and version record as `secret set`, for a
+ * `cf workers secrets bulk-edit` and version record as `secret set`, for a
  * connection that command already has. `changes` maps each name to its
  * value, or null to remove it. Returns what changed, or null when a removal
  * found nothing to remove.
@@ -311,50 +312,11 @@ export async function applyGatewaySettings(
 }
 
 /**
- * Set settings a registered provider row holds from another command
- * (`mcp add`: a remote MCP app's own `<APPID>_MCP_TOKEN`, or its OAuth
- * client's `_MCP_CLIENT_ID` and `_SECRET`): `secret set`'s own path for
- * a row's setting, so the same lease, one Gateway version, and the row
- * bound to the hosts and auth it has now (`providers.value-bound-to-hosts`).
- * Each name must be a catalog setting or one a row holds.
- */
-export async function applyProviderSettings(
-  connection: Pick<
-    Awaited<ReturnType<typeof connectToGateway>>,
-    "cf" | "db" | "deployer" | "accountName" | "gatewayUrl" | "install" | "names"
-  >,
-  changes: Readonly<Record<string, string>>,
-  options: Pick<SecretOptions, "flags" | "out" | "announce">,
-): Promise<Applied> {
-  const names = Object.keys(changes);
-  const registry = await gatewayRegistry(connection.db, connection.install);
-  const providers = providerRowsNaming(registry, names);
-  const held = new Set(providers.flatMap((row) => capabilitySettings(row.capability)));
-  for (const name of names) {
-    if (!isSettableGatewaySetting(name) && !held.has(name)) throw new Error(`${name} isn't a Gateway setting`);
-  }
-  // Where each row's key goes, as secret set says it before a value is used.
-  sayWhereKeysGo(providers, names, options.out);
-  const reached: Reached = {
-    route: { gateway: names, app: null, undeclared: [] },
-    cf: connection.cf,
-    db: connection.db,
-    deployer: connection.deployer,
-    accountName: connection.accountName,
-    gatewayHost: connection.gatewayUrl.replace(/^https:\/\//, ""),
-    gatewayWorker: connection.names.worker,
-    app: null,
-    providers,
-  };
-  return (await apply(reached, changes, options, SecretAction.Set))!;
-}
-
-/**
  * Set an app's settings from `configure`, which already reached the
  * Gateway and found the app: the same routing (a Gateway setting to the
  * Gateway, a name the manifest lists to the app's Workers, anything else
  * refused before a value is used), leases, replaceable-version checks,
- * one `cf workers secrets bulk` per Worker and version records as
+ * one `cf workers secrets bulk-edit` per Worker and version records as
  * `secret set`. `app` is null before the app's first deploy: then a name
  * of the app's own is refused with APP_NOT_FOUND, and nothing changes.
  */
@@ -556,7 +518,8 @@ export async function listSecrets(options: ListSecretsOptions): Promise<void> {
         secretNames,
         lookup: registry,
       });
-      apps.push({ id: app.appSlug, setup, rows: settingsRows(app.appSlug, report.settings) });
+      const pair = oneOfStatus(report.features, reportOneOfGroups(report.features, registry));
+      apps.push({ id: app.appSlug, setup, rows: settingsRows(app.appSlug, report.settings, pair) });
     }
     const rows = apps.flatMap((app) => app.rows);
     shown(
@@ -622,7 +585,8 @@ export async function listSecrets(options: ListSecretsOptions): Promise<void> {
     secretNames: own,
     lookup: registry,
   });
-  const rows = settingsRows(manifest.id, report.settings).map((row) =>
+  const pair = oneOfStatus(report.features, reportOneOfGroups(report.features, registry));
+  const rows = settingsRows(manifest.id, report.settings, pair).map((row) =>
     // Before the first deploy there is no Worker to hold the app's own.
     !workerName && row.where === manifest.id ? { ...row, status: chalk.dim("after first deploy") } : row,
   );
@@ -1128,7 +1092,7 @@ interface Destination {
 
 /**
  * Apply the changes where each name goes, every check before the first
- * change: take the Gateway's lease and then the app's, find the app's
+ * change: take the app's lease and then the Gateway's, find the app's
  * Workers, run the replace check on every target (and for `unset`, keep the
  * names each target holds), then patch each destination in turn, the
  * Gateway's first, a step each. A failure after a patch landed says what
@@ -1148,15 +1112,15 @@ async function apply(
     Object.fromEntries(names.map((name) => [name, changes[name] ?? null]));
   const removing = action === SecretAction.Unset;
 
-  const gatewayLease =
-    route.gateway.length > 0 ? await acquireGatewayLease({ db, out }, LeasePurpose.GatewaySecrets) : null;
+  const appLease = app
+    ? await acquireAppLease(
+        { db, out },
+        { workerName: app.workerName, appId: app.manifest.id, purpose: LeasePurpose.AppSecrets },
+      )
+    : null;
   try {
-    const appLease = app
-      ? await acquireAppLease(
-          { db, out },
-          { workerName: app.workerName, appId: app.manifest.id, purpose: LeasePurpose.AppSecrets },
-        )
-      : null;
+    const gatewayLease =
+      route.gateway.length > 0 ? await acquireGatewayLease({ db, out }, LeasePurpose.GatewaySecrets) : null;
     try {
       const destinations: Destination[] = [];
       // The install row as the Gateway's lease found it: its host rule binds a registered provider's key.
@@ -1334,10 +1298,10 @@ async function apply(
       }
       return applied;
     } finally {
-      await appLease?.release();
+      await gatewayLease?.release();
     }
   } finally {
-    await gatewayLease?.release();
+    await appLease?.release();
   }
 }
 

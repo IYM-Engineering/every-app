@@ -2,7 +2,9 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { MeetingDetail } from "../types";
 import { AppFrame, Sidebar, SidebarSection, type FrameRecorder, type SidebarProps } from "./AppFrame";
+import { HomeScreen } from "./HomeScreen";
 import { MeetingScreen } from "./MeetingScreen";
+import type { LocalModelsProps, LocalModelView } from "./LocalModels";
 import { SettingsScreen } from "./SettingsScreen";
 import { Transcript } from "./Transcript";
 
@@ -238,7 +240,6 @@ describe("MeetingScreen", () => {
             meetingId: "m-1",
             title: "Pricing call",
             startedAt: "",
-            mode: "realtime",
             mic: "ok",
             system: "ok",
           },
@@ -260,7 +261,6 @@ describe("MeetingScreen", () => {
       meetingId: "m-1",
       title: "Pricing call",
       startedAt: "",
-      mode: "realtime" as const,
       mic: "ok" as const,
       system: "ok" as const,
     },
@@ -269,28 +269,17 @@ describe("MeetingScreen", () => {
     elapsedMs: 0,
   };
 
-  it("during: says when transcription is reconnecting, then catching up", () => {
+  it("during: says when the speech model isn't answering, and stops saying it once it is", () => {
     const { rerender } = render(
       <MeetingScreen
         {...base}
         phase="during"
-        transcription="reconnecting"
+        transcription="local_down"
         live={live}
       />,
     );
     expect(screen.getByRole("status").textContent).toBe(
-      "Reconnecting to transcription…",
-    );
-    rerender(
-      <MeetingScreen
-        {...base}
-        phase="during"
-        transcription="catching_up"
-        live={live}
-      />,
-    );
-    expect(screen.getByRole("status").textContent).toBe(
-      "Catching up on the transcript…",
+      "The speech model on this Mac isn't answering. Audio is kept for up to 5 minutes.",
     );
     rerender(
       <MeetingScreen
@@ -303,35 +292,24 @@ describe("MeetingScreen", () => {
     expect(screen.queryByRole("status")).toBeNull();
   });
 
-  it("during: a long Stop shows Finishing, and says it's catching up when it is", () => {
+  it("during: a long Stop shows Finishing, with the time once it's taking a while", () => {
     const onStop = vi.fn();
     const { rerender } = render(
       <MeetingScreen
         {...base}
         phase="during"
         stopping
-        transcription="catching_up"
-        live={live}
-        onStop={onStop}
-      />,
-    );
-    expect(screen.getByText("Catching up on the transcript…")).toBeTruthy();
-    const finishing = screen.getByRole("button", {
-      name: /Finishing/,
-    }) as HTMLButtonElement;
-    expect(finishing.disabled).toBe(true);
-    expect(screen.queryByRole("button", { name: /^Stop$/ })).toBeNull();
-    rerender(
-      <MeetingScreen
-        {...base}
-        phase="during"
-        stopping
+        transcription="local_down"
         live={live}
         onStop={onStop}
       />,
     );
     expect(screen.getByText("Finishing the transcript…")).toBeTruthy();
-    // The elapsed time shows once it's taking a while.
+    const finishing = screen.getByRole("button", {
+      name: /Finishing/,
+    }) as HTMLButtonElement;
+    expect(finishing.disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: /^Stop$/ })).toBeNull();
     rerender(
       <MeetingScreen
         {...base}
@@ -361,14 +339,12 @@ describe("MeetingScreen", () => {
       <MeetingScreen
         {...base}
         phase="during"
-        warning="Connection is slow, some audio may be skipped."
-        warningDetail="Their side: 3 chunks waiting"
+        warning="The speech model on this Mac fell more than 5 minutes behind, so the oldest audio wasn't written down."
         live={{
           recording: {
             meetingId: "m-1",
             title: "Pricing call",
             startedAt: "",
-            mode: "fallback",
             mic: "ok",
             system: "ok",
           },
@@ -378,11 +354,9 @@ describe("MeetingScreen", () => {
         }}
       />,
     );
-    const status = screen.getByRole("status");
-    expect(status.textContent).toBe(
-      "Connection is slow, some audio may be skipped.",
+    expect(screen.getByRole("status").textContent).toBe(
+      "The speech model on this Mac fell more than 5 minutes behind, so the oldest audio wasn't written down.",
     );
-    expect(status.getAttribute("title")).toBe("Their side: 3 chunks waiting");
   });
 
   it("after: a meeting left recording offers Finish to its owner", () => {
@@ -436,7 +410,6 @@ describe("AppFrame while recording", () => {
       meetingId: "m-1",
       title: "Pricing call",
       startedAt: "",
-      mode: "realtime",
       mic: "ok",
       system: "ok",
     },
@@ -565,6 +538,55 @@ describe("AppFrame while recording", () => {
     expect(screen.queryByRole("group", { name: "Recording" })).toBeNull();
     expect(screen.getByRole("button", { name: /New note/ })).toBeTruthy();
   });
+
+  it("anchors bottomBar inside the canvas rather than over the sidebar", () => {
+    render(
+      <AppFrame sidebar={sidebar} bottomBar={<div data-testid="dictation-slot">Listening</div>}>
+        <p>Home</p>
+      </AppFrame>,
+    );
+    const canvas = screen.getByRole("main");
+    const side = screen.getByRole("complementary", { name: "Sidebar" });
+    expect(within(canvas).getByTestId("dictation-slot")).toBeTruthy();
+    expect(within(side).queryByTestId("dictation-slot")).toBeNull();
+  });
+});
+
+describe("HomeScreen cold-start layout stability", () => {
+  it("keeps Notes hidden while both panels are on initial cold load, then renders it once Coming up settles or Notes is released", () => {
+    const base = {
+      onTakeNotes: () => {},
+      onOpenMeeting: () => {},
+    };
+    const { rerender, container } = render(
+      <HomeScreen {...base} comingUp={{ status: "loading" }} recent={{ status: "loading" }} />,
+    );
+    expect(screen.getByText("Coming up")).toBeTruthy();
+    expect(container.querySelectorAll(".o-cu-day")).toHaveLength(1);
+    expect(screen.queryByText("Notes")).toBeNull();
+
+    // Once Coming up settles, Notes mounts at its final position even while still loading.
+    rerender(
+      <HomeScreen
+        {...base}
+        comingUp={{ status: "ready", data: { state: "ok", events: [] } }}
+        recent={{ status: "loading" }}
+      />,
+    );
+    expect(screen.getByText("Notes")).toBeTruthy();
+
+    // If the slow-calendar timeout fires while both are still loading, Notes mounts and Coming up reserves height.
+    rerender(
+      <HomeScreen
+        {...base}
+        comingUp={{ status: "loading" }}
+        recent={{ status: "loading" }}
+        reserveComingUpHeight
+      />,
+    );
+    expect(screen.getByText("Notes")).toBeTruthy();
+    expect(container.querySelector(".o-cu.o-cu-reserved")).toBeTruthy();
+  });
 });
 
 describe("Sidebar", () => {
@@ -644,6 +666,15 @@ describe("Sidebar", () => {
     expect(screen.getByRole("heading", { name: "Scribe" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "Dictation" })).toBeTruthy();
   });
+
+  it("keeps a stable account-row height while loading and renders one compact folder ghost row", () => {
+    const { container } = render(
+      <Sidebar {...base} account={null} folders={{ status: "loading" }} />,
+    );
+    const settingsBtn = screen.getByRole("button", { name: "Settings" });
+    expect(settingsBtn.className).toContain("o-mac-account");
+    expect(container.querySelectorAll("ul[aria-busy] li")).toHaveLength(1);
+  });
 });
 
 describe("SettingsScreen", () => {
@@ -682,6 +713,41 @@ describe("SettingsScreen", () => {
     expect(onOpen).toHaveBeenCalledWith("systemAudio");
     expect(screen.queryByRole("button", { name: "Grant" })).toBeNull();
     expect(screen.queryByLabelText("Echo cancellation")).toBeNull();
+  });
+
+  it("makes only the first missing permission's Grant the primary", () => {
+    const props = {
+      account: { status: "loading" },
+      calendar: { status: "loading" },
+      launchAtLogin: true,
+      detectCalls: true,
+      theme: "system",
+    } as const;
+    const { rerender } = render(
+      <SettingsScreen
+        {...props}
+        permissions={{
+          status: "ready",
+          data: { mic: "undetermined", systemAudio: "unknown", notifications: "undetermined" },
+        }}
+        accessibility="unknown"
+      />,
+    );
+    const grants = screen.getAllByRole("button", { name: "Grant" });
+    expect(grants).toHaveLength(3);
+    expect(grants.map((b) => b.classList.contains("o-btn-primary"))).toEqual([true, false, false]);
+    // With the others allowed, Accessibility's Grant is the primary.
+    rerender(
+      <SettingsScreen
+        {...props}
+        permissions={{
+          status: "ready",
+          data: { mic: "granted", systemAudio: "unknown", notifications: "granted" },
+        }}
+        accessibility="unknown"
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Grant" }).classList.contains("o-btn-primary")).toBe(true);
   });
 
   it("after: the tab follows the caller (a ?tab= link on the meeting already open)", () => {
@@ -777,7 +843,7 @@ describe("SettingsScreen record shortcut", () => {
   });
 });
 
-describe("SettingsScreen transcription", () => {
+describe("SettingsScreen speech to text", () => {
   const settings = {
     account: { status: "loading" },
     permissions: { status: "loading" },
@@ -786,100 +852,177 @@ describe("SettingsScreen transcription", () => {
     detectCalls: true,
     theme: "system",
   } as const;
-  const server = {
-    enabled: true,
-    baseUrl: "http://localhost:50060/v1",
-    model: "large-v3",
-    keySaved: false,
-    test: { kind: "idle" },
-  } as const;
+  const model = (patch: Partial<LocalModelView>): LocalModelView => ({
+    id: "cohere-transcribe-2.0-nano",
+    name: "Cohere Transcribe 2 Nano",
+    description: "Fast, accurate dictation in 14 languages on any hardware",
+    license: "apache-2.0",
+    pageUrl:
+      "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf",
+    sizeBytes: 527_797_280,
+    languages: [
+      "en",
+      "fr",
+      "de",
+      "it",
+      "es",
+      "pt",
+      "el",
+      "nl",
+      "pl",
+      "zh",
+      "ja",
+      "ko",
+      "vi",
+      "ar",
+    ],
+    recommended: true,
+    picks: [],
+    grade: "A-",
+    hints: [],
+    status: { state: "absent" },
+    ...patch,
+  });
+  const nano = model({});
+  const parakeet = model({
+    id: "parakeet-unified-en-0.6b",
+    name: "Parakeet Unified English 0.6B",
+    license: "other",
+    languages: ["en"],
+    recommended: false,
+    picks: ["best", "fast"],
+    hints: ["English only"],
+    sizeBytes: 731_357_568,
+  });
+  const voxtral = model({
+    id: "Voxtral-Mini-4B-Realtime-2602",
+    name: "Voxtral Mini 4B Realtime",
+    recommended: false,
+    hints: ["Too slow for meetings on this Mac"],
+    sizeBytes: 4_731_791_648,
+  });
+  const transcription = (local: LocalModelsProps) => local;
 
-  it("is off by default, and says where audio and text go", () => {
-    (window as unknown as { PointerEvent?: unknown }).PointerEvent ??= window.MouseEvent;
-    const onEnabledChange = vi.fn();
-    const { rerender } = render(
+  it("is one list of models: no OpenAI, no server address, no key", () => {
+    render(
       <SettingsScreen
         {...settings}
-        transcription={{ ...server, enabled: false, baseUrl: "", model: "", onEnabledChange }}
+        transcription={transcription({ models: [nano], chosenId: nano.id })}
       />,
     );
-    expect(
-      screen.getByText(
-        "With your own server, meeting audio goes only to it, never to OpenAI or to Scribe. The transcript text still goes to Scribe, and Scribe's AI model writes the notes from it. The transcript arrives every 20 to 30 seconds instead of word by word.",
-      ),
-    ).toBeTruthy();
-    expect(screen.queryByLabelText("Server address")).toBeNull();
-    fireEvent.click(
-      screen.getByRole("switch", { name: "Use my own transcription server" }),
-    );
-    expect(onEnabledChange).toHaveBeenCalledWith(true);
-    // On, but nothing filled in: Test is off and the person is told a recording won't start.
-    rerender(
-      <SettingsScreen
-        {...settings}
-        transcription={{ ...server, baseUrl: "", model: "" }}
-      />,
-    );
-    expect(
-      screen.getByText(/Until then a recording\s+won't start\./),
-    ).toBeTruthy();
-    expect(
-      (screen.getByRole("button", { name: "Test" }) as HTMLButtonElement).disabled,
-    ).toBe(true);
-    rerender(<SettingsScreen {...settings} />);
-    expect(screen.queryByText("Transcription")).toBeNull();
+    expect(screen.getByRole("heading", { name: "Speech to text" })).toBeTruthy();
+    expect(screen.getByText(/Audio never leaves it/)).toBeTruthy();
+    expect(screen.queryByRole("radio", { name: /OpenAI|server/i })).toBeNull();
+    expect(screen.queryByLabelText(/API key|Server address|Model name/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Test" })).toBeNull();
   });
 
-  it("saves a field when it's left, never shows the key, and reports the test", () => {
-    const onBaseUrlChange = vi.fn();
-    const onModelChange = vi.fn();
-    const onKeyChange = vi.fn();
-    const onTest = vi.fn();
-    const props = { ...server, onBaseUrlChange, onModelChange, onKeyChange, onTest };
+  it("suggests Cohere Transcribe 2 Nano, shows each licence, and folds the rest away", () => {
+    const onDownload = vi.fn();
+    const onChoose = vi.fn();
+    render(
+      <SettingsScreen
+        {...settings}
+        transcription={transcription({
+          models: [nano, parakeet, voxtral],
+          chosenId: nano.id,
+          onDownload,
+          onChoose,
+        })}
+      />,
+    );
+    expect(screen.getByText("Recommended")).toBeTruthy();
+    expect(screen.queryByText("Best for your languages")).toBeNull();
+    expect(screen.getByText(/528 MB/)).toBeTruthy();
+    const licence = screen.getByRole("link", { name: /Apache 2.0/ });
+    expect(licence.getAttribute("href")).toBe(nano.pageUrl);
+    expect(licence.getAttribute("target")).toBe("_blank");
+    expect(screen.getByRole("status").textContent).toBe(
+      "Download Cohere Transcribe 2 Nano to transcribe on this Mac. Until then a recording won't start.",
+    );
+    expect(screen.queryByText("Parakeet Unified English 0.6B")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Other models (2)" }));
+    expect(screen.getByRole("link", { name: /Own licence/ })).toBeTruthy();
+    expect(screen.getByText(/Too slow for meetings on this Mac/)).toBeTruthy();
+    fireEvent.click(
+      within(
+        screen.getByRole("radiogroup", { name: "Speech model" }),
+      ).getAllByRole("button", { name: "Download" })[0]!,
+    );
+    expect(onDownload).toHaveBeenCalledWith(nano.id);
+    fireEvent.click(
+      screen.getByRole("radio", { name: "Parakeet Unified English 0.6B" }),
+    );
+    expect(onChoose).toHaveBeenCalledWith(parakeet.id);
+  });
+
+  it("shows a download's progress, lets it be cancelled, and asks before deleting", () => {
+    const onCancel = vi.fn();
+    const onDelete = vi.fn();
     const { rerender } = render(
-      <SettingsScreen {...settings} transcription={props} />,
+      <SettingsScreen
+        {...settings}
+        transcription={transcription({
+          models: [
+            model({
+              status: {
+                state: "downloading",
+                receivedBytes: 211_118_912,
+                totalBytes: 527_797_280,
+              },
+            }),
+          ],
+          chosenId: nano.id,
+          onCancel,
+          onDelete,
+        })}
+      />,
     );
-    const address = screen.getByLabelText("Server address") as HTMLInputElement;
-    expect(address.value).toBe("http://localhost:50060/v1");
-    fireEvent.change(address, { target: { value: " localhost:8000/v1 " } });
-    expect(onBaseUrlChange).not.toHaveBeenCalled();
-    fireEvent.blur(address);
-    expect(onBaseUrlChange).toHaveBeenCalledWith("localhost:8000/v1");
-    fireEvent.blur(screen.getByLabelText("Model")); // unchanged: nothing to save
-    expect(onModelChange).not.toHaveBeenCalled();
-
-    const key = screen.getByLabelText("API key") as HTMLInputElement;
-    expect(key.type).toBe("password");
-    fireEvent.change(key, { target: { value: "sk-local" } });
-    fireEvent.blur(key);
-    expect(onKeyChange).toHaveBeenCalledWith("sk-local");
-    expect(key.value).toBe("");
-    expect(screen.queryByRole("button", { name: "Remove API key" })).toBeNull();
-
-    fireEvent.click(screen.getByRole("button", { name: "Test" }));
-    expect(onTest).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("40%")).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toMatch(
+      /is downloading\. A recording can start once it's done\./,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(onCancel).toHaveBeenCalledWith(nano.id);
     rerender(
       <SettingsScreen
         {...settings}
-        transcription={{ ...props, keySaved: true, test: { kind: "ok", ms: 420 } }}
+        transcription={transcription({
+          models: [
+            model({
+              status: {
+                state: "failed",
+                error: "Couldn't download it. Hugging Face answered HTTP 503.",
+                receivedBytes: 0,
+                totalBytes: 1,
+              },
+            }),
+          ],
+          chosenId: nano.id,
+          onCancel,
+          onDelete,
+        })}
       />,
     );
-    expect(screen.getByText("Your server answered in 0.4 s.")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Remove API key" }));
-    expect(onKeyChange).toHaveBeenLastCalledWith("");
+    expect(screen.getByRole("alert").textContent).toMatch(/HTTP 503/);
+    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
     rerender(
       <SettingsScreen
         {...settings}
-        transcription={{
-          ...props,
-          baseUrlError: "Use an https address, or http for a server on this Mac or your local network.",
-          test: { kind: "error", message: "Your transcription server at localhost:50060 isn't answering." },
-        }}
+        transcription={transcription({
+          models: [model({ status: { state: "ready" } })],
+          chosenId: nano.id,
+          engine: { state: "ready", modelId: nano.id, backend: "Metal" },
+          onCancel,
+          onDelete,
+        })}
       />,
     );
-    expect(screen.getByRole("alert").textContent).toMatch(/Use an https address/);
-    expect(
-      screen.getByText("Your transcription server at localhost:50060 isn't answering."),
-    ).toBeTruthy();
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.getByText("In use")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    expect(onDelete).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Delete 528 MB" }));
+    expect(onDelete).toHaveBeenCalledWith(nano.id);
   });
 });

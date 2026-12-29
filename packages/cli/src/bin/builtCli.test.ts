@@ -40,7 +40,7 @@ import { text } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { commandPaths } from "@/app";
-import { DEFAULT_WORKER, WORKERS_DIR } from "@/lib/app/buildOutput";
+import { DEFAULT_WORKER, workersDir } from "@/lib/app/buildOutput";
 import { openAppRelease } from "@/lib/app/release";
 import { cfD1Database } from "@/lib/cf/d1";
 import { CfError } from "@/lib/cf/errors";
@@ -557,6 +557,30 @@ describe.runIf(process.env["EVERYAPP_BUILT_CLI"] === "1")("the built CLI", { tim
       expectProtocol(unknown);
     }));
 
+  it("requires project trust before executing even the deploy manifest", async () => {
+    const cwd = path.join(tmp, "untrusted");
+    fs.mkdirSync(cwd);
+    const marker = path.join(cwd, "manifest-ran");
+    fs.writeFileSync(
+      path.join(cwd, "everyapp.config.ts"),
+      'import fs from "node:fs"; fs.writeFileSync("manifest-ran", "yes"); export default {};',
+    );
+    const args = ["deploy", "--yes", "--json"];
+    const refused = await everyapp(args, { cwd });
+    expect(refused.exitCode, describeRun(refused)).toBe(1);
+    expect(refused.events).toMatchObject([{
+      type: "error",
+      code: "CONFIRMATION_REQUIRED",
+      data: { authorize: true, rerun: expect.stringMatching(/deploy --yes --json --trusted-project$/) },
+    }]);
+    expect(fs.existsSync(marker)).toBe(false);
+
+    // The invalid manifest stops the authorized invocation before any Cloudflare call.
+    const trusted = await everyapp([...args, "--trusted-project"], { cwd });
+    expect(trusted.exitCode, describeRun(trusted)).toBe(1);
+    expect(fs.existsSync(marker)).toBe(true);
+  });
+
   it("creates an app from the starter in a directory outside the checkout", () =>
     timed("create", async () => {
       // This commit's SDK and CLI, linked from the checkout: the published
@@ -749,7 +773,7 @@ describe.runIf(process.env["EVERYAPP_BUILT_CLI"] === "1")("the built CLI", { tim
         // config.json calls it "production" either way, so the policy
         // check can't tell): React's production chunks carry its
         // minified-error prefix, its development ones the jsxDEV runtime.
-        const chunksDir = path.join(release.dir, WORKERS_DIR, DEFAULT_WORKER, "bundle", "assets");
+        const chunksDir = path.join(await workersDir(release.dir), DEFAULT_WORKER, "bundle", "assets");
         const chunks = fs
           .readdirSync(chunksDir)
           .filter((name) => name.endsWith(".js"))

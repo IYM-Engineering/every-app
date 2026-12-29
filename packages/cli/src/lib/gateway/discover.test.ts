@@ -54,6 +54,7 @@ async function addGateway(entry: TestAccount, database: string, gatewayHost: str
     zoneName: "example.com",
     gatewayHost,
     appBaseDomain: gatewayHost,
+    appWildcard: true,
     oauthKvId: "kv",
     sourceTreeSha256: null,
     releaseOrigin: null,
@@ -583,6 +584,16 @@ describe("two Gateways in one account", () => {
     } finally {
       stderr.mockRestore();
     }
+  });
+
+  it("selects the same Gateway by hostname or full URL", async () => {
+    vi.stubEnv("EVERYAPP_GATEWAY_URL", "apps.acme.com");
+    for (const flag of ["demo.acme.com", "Demo.Acme.com/", "https://demo.acme.com"]) {
+      const connection = await connectToGateway({ gateway: requestedGatewayUrl(flag), createCf, interactive: false });
+      expect(connection.names.worker).toBe("every-app-gateway-demo");
+      expect(connection.gatewayUrl).toBe("https://demo.acme.com");
+    }
+    expect(requestedGatewayUrl()).toBe("https://apps.acme.com");
   });
 
   it("connects by name, bare or as its Worker's, the default's too, read from --gateway as commands read it", async () => {

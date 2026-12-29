@@ -2,7 +2,7 @@
   "name": "everyapp-desktop",
   "productName": "Every App",
   "private": true,
-  "version": "0.1.9",
+  "version": "0.2.2",
   "description": "Every App for Mac: the desktop app (Scribe meeting notes first)",
   "author": "Every App",
   "main": "./out/main/index.js",
@@ -16,18 +16,25 @@
     "package:local": "node scripts/package-local.mjs",
     "dist": "node scripts/release-helper.mjs && electron-vite build && electron-builder --config electron-builder.config.cjs --mac",
     "release": "bash scripts/release-mac.sh",
+    "preview": "node scripts/preview-mac.mjs",
     "icons": "node scripts/make-icons.mjs",
     "check:icon": "node scripts/check-app-icon.mjs",
     "e2e": "playwright test",
     "deploy:updates": "wrangler deploy -c updates/wrangler.jsonc"
   },
   "dependencies": {
-    "electron-updater": "^6.8.11"
+    "electron-updater": "^6.8.11",
+    "transcribe-cpp": "0.6.0"
   },
   "devDependencies": {
     "@every-app/desktop-ui": "workspace:*",
+    "@handy-computer/models": "0.5.0",
+    "@phosphor-icons/react": "^2.1.10",
     "@playwright/test": "1.64.1",
     "@tailwindcss/vite": "^4.3.3",
+    "@tanstack/db-sqlite-persistence-core": "1.0.0-rc.1.7",
+    "@tanstack/electron-db-sqlite-persistence": "1.0.0-rc.1.7",
+    "@tanstack/react-db": "1.0.0-rc.1.7",
     "@tanstack/react-query": "^5.105.1",
     "@tanstack/react-router": "^1.170.46",
     "@types/node": "^22.20.5",
@@ -37,7 +44,6 @@
     "electron": "^45.2.1",
     "electron-builder": "^26.18.0",
     "electron-vite": "^6.0.0",
-    "lucide-react": "^0.542.0",
     "playwright": "1.64.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

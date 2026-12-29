@@ -22,6 +22,10 @@
  *    and the result kept;
  *  - a call whose result is a file's bytes (`cf r2 objects get`) has its
  *    stdout written to a file as it arrives, never decoded as text;
+ *  - a request body travels in a private file named `@<file>` on argv,
+ *    never as the body itself ({@link argFilesPreload});
+ *  - account-plane calls keep Node's compiled copy of cf between runs, so
+ *    each one starts sooner ({@link cfCompileCacheDir});
  *  - on Ctrl+C or SIGTERM, running cf calls are stopped and their private
  *    files removed before everyapp exits (../interrupt.ts).
  *
@@ -32,12 +36,14 @@ import { createWriteStream } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { trackChild } from "@/lib/interrupt";
+import type { WorkerReaders } from "./workerReaders";
 import {
   PROCESS_GROUPS,
   spawnLongRunning,
   stopChild,
   type LongRunningProcess,
 } from "@/lib/longRunning";
+import { diagnosticLines, diagnosticRedactor } from "@/lib/output/diagnostics";
 import { handTerminalOver } from "@/lib/output/terminal";
 import { outputTail } from "@/lib/output/text";
 import { buildNodeOptions } from "@/lib/runtime";
@@ -52,6 +58,7 @@ import {
 } from "./errors";
 import {
   CF_FILES_PREFIX,
+  cfCompileCacheDir,
   cfNeutralDir,
   privateTempDir,
   thisNodeBinDir,
@@ -85,7 +92,7 @@ export interface CfCall {
   /** Written to a private temp directory (files 0600) and removed afterwards. */
   files?: Record<string, string | object>;
   env?: Record<string, string | undefined>;
-  /** Sees stdout and stderr as they arrive (piped modes), e.g. a login's code. */
+  /** Filtered diagnostic lines, except for a device login's immediate prompt. */
   onOutput?: (chunk: string) => void;
   /**
    * Write stdout's bytes to this file instead of keeping them as text (piped
@@ -122,6 +129,8 @@ export interface CfRunner {
 export interface CfRunnerOptions {
   /** Passed to every call as CLOUDFLARE_ACCOUNT_ID. */
   accountId?: string;
+  /** Short-lived readers for the current status report only. */
+  readers?: WorkerReaders;
   /** Overrides how `cf` is found (tests point it at a fake script). */
   resolveBinary?: (projectRoot?: string) => Promise<CfBinary>;
   /** Quiet period after a complete JSON result before a `--local` call is stopped. */
@@ -143,8 +152,14 @@ export function createCfRunner(options: CfRunnerOptions = {}): CfRunner {
     mode: CfOutputMode,
     extra: Record<string, string | undefined> = {},
   ): Promise<NodeJS.ProcessEnv> {
+    // Not for project calls: a build would fill it with the app's own code.
+    const compileCache =
+      plane === "account" && mode !== "interactive" && baseEnv["NODE_COMPILE_CACHE"] === undefined
+        ? await cfCompileCacheDir()
+        : null;
     const env: NodeJS.ProcessEnv = {
       ...baseEnv,
+      ...(compileCache ? { NODE_COMPILE_CACHE: compileCache } : {}),
       // cf otherwise hands the call to any cf it resolves from the working
       // directory; which cf runs is the runner's choice (./bin.ts).
       CF_DELEGATION: "1",
@@ -179,9 +194,15 @@ export function createCfRunner(options: CfRunnerOptions = {}): CfRunner {
         if (call.plane === "project" && runsPackageManager(args)) {
           await assertToolchainNode(cwd, env);
         }
+        if (options.readers && !options.resolveBinary && !process.env["EVERYAPP_CF_BINARY"]) {
+          const read = await options.readers.run(call, binary, args, cwd, env, call.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+          if (read) return read;
+        }
         return await spawnCf({
           binary,
           args,
+          files: call.files,
+          argFiles: Object.values(files?.paths ?? {}).filter((file) => args.includes(`@${file}`)),
           cwd,
           env,
           onOutput: call.onOutput,
@@ -230,7 +251,8 @@ export async function runCfJson<T>(
   }
   const validated = schema.safeParse(parsed);
   if (!validated.success) {
-    throw new CfOutputError(command, validated.error.message);
+    // Schema messages and paths can contain response values.
+    throw new CfOutputError(command, `unexpected response shape (${validated.error.issues[0]?.code})`);
   }
   return validated.data;
 }
@@ -293,9 +315,36 @@ async function writePrivateFiles(files: Record<string, string | object>): Promis
   return { paths, remove: cleanup };
 }
 
+/**
+ * cf 1.0 takes a flag's value only as given (`--body '<json>'`): the betas
+ * read `--body @<file>` from the file, and 1.0 passes the `@` through. A
+ * body can hold a secret (a Hyperdrive password, an identity provider's
+ * client secret, a secret's value), which on argv anyone on the machine
+ * could read in the process list, and can be larger than Linux lets one
+ * argument be (128 KiB, a D1 batch). So a body still travels in one of the
+ * call's private files, and cf is started with this module preloaded
+ * (`node --import`): before cf runs, it puts each `@<file>` argument naming
+ * one of `files` back as the file's contents in cf's own `process.argv`,
+ * which the process list never shows. cf's telemetry records a `--body`
+ * as `<REDACTED>`. An app's own older cf reads the same contents it would
+ * have read itself.
+ */
+function argFilesPreload(files: readonly string[]): string {
+  const code = `import { readFileSync } from "node:fs";
+const files = new Set(${JSON.stringify(files.map((file) => `@${file}`))});
+for (let i = 2; i < process.argv.length; i += 1) {
+  if (files.has(process.argv[i])) process.argv[i] = readFileSync(process.argv[i].slice(1), "utf8");
+}
+`;
+  return `data:text/javascript,${encodeURIComponent(code)}`;
+}
+
 interface SpawnCfOptions {
   binary: CfBinary;
   args: string[];
+  /** Files named `@<file>` in `args`, whose contents cf gets in their place ({@link argFilesPreload}). */
+  argFiles?: readonly string[];
+  files?: CfCall["files"];
   cwd: string;
   env: NodeJS.ProcessEnv;
   onOutput?: (chunk: string) => void;
@@ -307,6 +356,7 @@ interface SpawnCfOptions {
 
 function spawnCf(options: SpawnCfOptions): Promise<CfResult> {
   const command = describe(options.args);
+  const redact = diagnosticRedactor(options.env, options.files);
   const interactive = options.mode === "interactive";
   // cf draws on the terminal itself: our spinner and open line make way.
   if (interactive) handTerminalOver();
@@ -314,7 +364,11 @@ function spawnCf(options: SpawnCfOptions): Promise<CfResult> {
   return new Promise<CfResult>((resolve, reject) => {
     const child = spawn(
       process.execPath,
-      [options.binary.path, ...options.args],
+      [
+        ...(options.argFiles?.length ? ["--import", argFilesPreload(options.argFiles)] : []),
+        options.binary.path,
+        ...options.args,
+      ],
       {
         cwd: options.cwd,
         env: options.env,
@@ -340,6 +394,13 @@ function spawnCf(options: SpawnCfOptions): Promise<CfResult> {
       outcome();
     };
 
+    // A timeout can cut a credential in half. Skip the unfinished line
+    // and don't flush partial output to a verbose listener after stopping.
+    const lastDiagnostic = () => {
+      let last: string | undefined;
+      diagnosticLines(redact, (text) => { last = outputTail(text).at(-1)?.trim(); }).push(stderr);
+      return last;
+    };
     const timeoutMs = options.timeoutMs;
     const deadline =
       timeoutMs === undefined
@@ -347,7 +408,7 @@ function spawnCf(options: SpawnCfOptions): Promise<CfResult> {
         : setTimeout(() => {
             stopChild(child, !interactive && PROCESS_GROUPS);
             finish(() =>
-              reject(new CfTimeoutError(command, timeoutMs, outputTail(stderr).at(-1)?.trim())),
+              reject(new CfTimeoutError(command, timeoutMs, lastDiagnostic())),
             );
           }, timeoutMs);
 
@@ -376,14 +437,23 @@ function spawnCf(options: SpawnCfOptions): Promise<CfResult> {
     written.catch(() => undefined);
     if (sink) child.stdout?.pipe(sink);
 
+    // A device login needs its prompt immediately, even without a newline.
+    const login = options.args[0] === "auth" && options.args[1] === "login";
     for (const [stream, append] of [
       ...(sink ? [] : [[child.stdout, (text: string) => (stdout += text)] as const]),
       [child.stderr, (text: string) => (stderr += text)],
     ] as const) {
-      stream?.on("data", (chunk: Buffer) => {
-        append(chunk.toString());
-        options.onOutput?.(chunk.toString());
+      const lines = options.onOutput && !login ? diagnosticLines(redact, options.onOutput) : null;
+      stream?.setEncoding("utf8");
+      stream?.on("data", (chunk: string) => {
+        if (settled) return;
+        append(chunk);
+        if (login) options.onOutput?.(chunk);
+        else lines?.push(chunk);
         watch();
+      });
+      stream?.on("end", () => {
+        if (!settled) lines?.end();
       });
     }
 
@@ -408,7 +478,7 @@ function spawnCf(options: SpawnCfOptions): Promise<CfResult> {
               kind: "unknown" as const,
             }
           : parseCfOutput(stderr, stdout);
-        reject(new CfError(parsed, { exitCode: code, stderr, stdout }));
+        reject(new CfError(parsed, { exitCode: code, stderr, stdout }, redact));
       });
     });
   });
@@ -435,5 +505,6 @@ function isCompleteJson(text: string): boolean {
 }
 
 function describe(args: CfCall["args"]): string {
-  return typeof args === "function" ? "cf" : ["cf", ...args].join(" ");
+  // Never echo a request body, SQL statement or other argument value.
+  return typeof args === "function" || !args[0] ? "cf" : `cf ${args[0]}`;
 }

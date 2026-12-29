@@ -10,7 +10,8 @@
  *                                   provider specs the app bundles
  *                                   (`providers`: .everyapp/providers/*.json,
  *                                   which `install` registers)
- *   .cloudflare/output/v0/...       the Build Output, placeholders and all
+ *   .cloudflare/output/v1/...       the Build Output, placeholders and all
+ *                                   (v0 from an app pinning a cf beta)
  *   migrations/                     the manifest's migrations directory,
  *                                   as it is (when there is one)
  *
@@ -30,9 +31,9 @@ import { cliVersion } from "@/lib/version";
 import { privateTempDir } from "@/lib/cf/privateDir";
 import { EveryAppError } from "@/lib/errors";
 import { isNotFoundError } from "@/lib/file-operations";
-import { CLI } from "@/lib/output/command";
 import {
   BaseReleaseSchema,
+  checkReleaseWorkers,
   extractRelease,
   hashReleaseTree,
   type ReleaseOrigin,
@@ -43,18 +44,23 @@ import {
   resolveMigrationBinding,
   type EveryAppCliManifest,
 } from "@/lib/manifest";
+import {
+  readDrizzleConfig,
+  readDrizzleMigrations,
+  type DrizzleMigration,
+  type DrizzleMigrationsTable,
+} from "@/lib/migrations/drizzlePostgres";
+import { CLI } from "@/lib/output/command";
 import type { EventSink } from "@/lib/output/events";
 import { fetchReleaseTarball, githubRepository, isUrl } from "@/lib/release/fetch";
 import { readBundledProviderSpecs } from "./bundledProviders";
 import { appSdkVersion } from "./sdkVersion";
-import { isProductionBuild } from "./buildOutput";
+import { BUILD_OUTPUT_PARENT, findBuildOutput, isProductionBuild } from "./buildOutput";
 
 /** The asset an app's GitHub release carries. */
 export const APP_RELEASE_TARBALL = "everyapp-release.tar.gz";
 /** Where a release keeps the app's migrations; its manifest's `migrations.dir`. */
 const RELEASE_MIGRATIONS_DIR = "migrations";
-const BUILD_OUTPUT_DIR = path.join(".cloudflare", "output");
-const BUILD_OUTPUT_VERSION = "v0";
 /** Never staged: what macOS leaves beside files. Tar readers see them as files. */
 const OS_LITTER = /^(\.DS_Store|\._.*)$/;
 
@@ -66,6 +72,7 @@ const AppReleaseSchema = BaseReleaseSchema.extend({
   manifest: z.record(z.string(), z.unknown()),
   /** The specs the app bundled (`.everyapp/providers/*.json`), for `install` to register. */
   providers: z.array(z.unknown()).max(50).optional(),
+  drizzleMigrationsTable: z.object({ schema: z.string().min(1), table: z.string().min(1) }).optional(),
 });
 type AppReleaseManifest = z.infer<typeof AppReleaseSchema>;
 
@@ -99,18 +106,58 @@ export function describeAppOrigin(origin: ReleaseOrigin): string {
  * it migrates a database; null when it doesn't.
  */
 function releasedMigrationsDir(manifest: EveryAppCliManifest): string | null {
-  if (manifest.migrations?.engine === "prisma") {
-    throw new EveryAppError(
-      "RELEASE_MIGRATIONS_UNSUPPORTED",
-      `${manifest.id} migrates with Prisma, which a release can't carry\nPrisma migrations (migrations.engine "prisma") need the app's source and its Prisma CLI.`,
-      { rerun: `${CLI} deploy`, rerunNote: "from a clone of the app, after pnpm install in it" },
-    );
-  }
   if (manifest.migrations?.dialect === "postgresql") return migrationsDir(manifest);
   const bindings = manifest.resources?.d1 ?? [];
   if (bindings.length === 0) return null;
   resolveMigrationBinding(bindings, manifest.migrations);
   return migrationsDir(manifest);
+}
+
+export async function checkReleaseMigrations(
+  manifest: EveryAppCliManifest,
+  dir: string,
+  prisma: () => EveryAppError,
+  action: "release" | "install" = "install",
+): Promise<DrizzleMigration[] | null> {
+  if (manifest.migrations?.engine === "prisma") throw prisma();
+  if (manifest.migrations?.dialect !== "postgresql") return null;
+  return readDrizzleMigrations(dir, action);
+}
+
+export function releaseDrizzleMigrationsTable(release: AppRelease): DrizzleMigrationsTable {
+  const recorded = release.release.drizzleMigrationsTable;
+  if (recorded) return recorded;
+  throw new EveryAppError(
+    "RELEASE_INVALID",
+    `${release.manifest.id} ${release.release.version} doesn't say which table its drizzle config's migrations.table and migrations.schema name\nNothing was registered, migrated or uploaded.`,
+    { fix: "ask the maintainer to publish a release with supported migrations" },
+  );
+}
+
+const packsDrizzlePostgres = (manifest: EveryAppCliManifest) =>
+  manifest.migrations?.dialect === "postgresql" && manifest.migrations.engine !== "prisma";
+
+export async function checkReleaseDrizzleConfig(
+  cwd: string,
+  manifest: EveryAppCliManifest,
+): Promise<DrizzleMigrationsTable | null> {
+  if (!packsDrizzlePostgres(manifest)) return null;
+  const config = await readDrizzleConfig(cwd, manifest.migrations?.config);
+  const dir = migrationsDir(manifest);
+  if (config.outDir !== path.resolve(cwd, dir)) {
+    const out =
+      config.out === undefined
+        ? `isn't set, so it is ${JSON.stringify(path.relative(cwd, config.outDir))}`
+        : `is ${JSON.stringify(config.out)}`;
+    const named =
+      manifest.migrations?.dir === undefined ? `isn't set, so it is ${JSON.stringify(dir)}` : `is ${JSON.stringify(dir)}`;
+    throw new EveryAppError(
+      "RELEASE_PACK_FAILED",
+      `out in ${config.file} ${out}, but migrations.dir in everyapp.config.ts ${named}\ndrizzle-kit migrate applies the migrations in out, and a release carries the ones in migrations.dir.`,
+      { fix: `name the same folder in both, then run ${CLI} release again` },
+    );
+  }
+  return config.migrationsTable;
 }
 
 /** Files under `root`, relative and `/`-separated. */
@@ -188,24 +235,23 @@ export async function packAppRelease({
   outFile,
   cfVersion,
   builtAt = new Date(),
+  drizzleMigrationsTable: checkedTable,
 }: {
   cwd: string;
   manifest: EveryAppCliManifest;
   outFile: string;
   cfVersion: string;
   builtAt?: Date;
+  drizzleMigrationsTable?: DrizzleMigrationsTable | null;
 }): Promise<AppReleaseManifest> {
-  const outputRoot = path.join(cwd, BUILD_OUTPUT_DIR);
-  const versions = fs.existsSync(outputRoot)
-    ? (await fsp.readdir(outputRoot)).filter((entry) => !OS_LITTER.test(entry))
-    : [];
-  if (versions.length !== 1 || versions[0] !== BUILD_OUTPUT_VERSION) {
-    throw new EveryAppError(
-      "RELEASE_PACK_FAILED",
-      `Expected the Build Output ${BUILD_OUTPUT_VERSION} alone in ${outputRoot}, found ${versions.length ? versions.join(", ") : "none"}.`,
-    );
+  let built;
+  try {
+    built = await findBuildOutput(cwd);
+  } catch (error) {
+    if (!(error instanceof EveryAppError)) throw error;
+    throw new EveryAppError("RELEASE_PACK_FAILED", error.message, { data: error.data });
   }
-  const outputDir = path.join(outputRoot, BUILD_OUTPUT_VERSION);
+  const { version: buildOutputVersion, dir: outputDir } = built;
   if (!(await isProductionBuild(outputDir))) {
     throw new EveryAppError(
       "RELEASE_PACK_FAILED",
@@ -213,6 +259,15 @@ export async function packAppRelease({
       { fix: "build with `cf build --mode production` (plain `cf build` for a Vite app)" },
     );
   }
+  const drizzleMigrationsTable = checkedTable === undefined ? await checkReleaseDrizzleConfig(cwd, manifest) : checkedTable;
+  await checkReleaseMigrations(manifest, path.resolve(cwd, migrationsDir(manifest)), () =>
+    new EveryAppError(
+      "RELEASE_MIGRATIONS_UNSUPPORTED",
+      `${manifest.id} uses Prisma migrations, which releases don't support`,
+      { fix: "use supported migrations before publishing a release" },
+    ),
+    "release",
+  );
   const migrations = releasedMigrationsDir(manifest);
   // The specs the app bundles ride in release.json: a spec names settings
   // and never holds a value, and `.everyapp/` itself never ships.
@@ -231,12 +286,14 @@ export async function packAppRelease({
         dereference: true,
         filter: (source) => !OS_LITTER.test(path.basename(source)),
       });
-    await copy(outputDir, path.join(BUILD_OUTPUT_DIR, BUILD_OUTPUT_VERSION));
+    await copy(outputDir, path.join(BUILD_OUTPUT_PARENT, buildOutputVersion));
     const migrationsFrom = migrations ? path.resolve(cwd, migrations) : null;
     const hasMigrations =
       migrationsFrom !== null && fs.existsSync(migrationsFrom) && fs.statSync(migrationsFrom).isDirectory();
     if (hasMigrations) await copy(migrationsFrom, RELEASE_MIGRATIONS_DIR);
     await checkStagedFiles(stageDir);
+    // Copying follows links, so check the actual files the installer will see.
+    await checkReleaseWorkers(stageDir, outFile, "app");
 
     const packageJson = JSON.parse(
       await fsp.readFile(path.join(cwd, "package.json"), "utf8").catch(() => "{}"),
@@ -253,10 +310,11 @@ export async function packAppRelease({
       cfVersion,
       cliVersion,
       sdkVersion: appSdkVersion(cwd),
-      buildOutputVersion: BUILD_OUTPUT_VERSION,
+      buildOutputVersion,
       sha256: await hashReleaseTree(stageDir),
       migrations: hasMigrations ? await readJournal(path.join(stageDir, RELEASE_MIGRATIONS_DIR)) : [],
       ...(providers.length > 0 ? { providers } : {}),
+      ...(drizzleMigrationsTable ? { drizzleMigrationsTable } : {}),
       // Its migrations, wherever the app keeps them, are migrations/ here.
       manifest: (manifest.migrations || hasMigrations
         ? {
@@ -305,9 +363,26 @@ export async function openAppRelease(
       throw new EveryAppError(
         "RELEASE_INVALID",
         `${tarball}'s manifest keeps its migrations in ${dirName}; a release keeps them in ${RELEASE_MIGRATIONS_DIR}/.`,
+        { fix: "ask the maintainer to publish a release with supported migrations" },
       );
     }
-    return { dir, release, manifest, origin, cleanup };
+    if (release.drizzleMigrationsTable !== undefined && !packsDrizzlePostgres(manifest)) {
+      throw new EveryAppError(
+        "RELEASE_INVALID",
+        `${tarball} records a Postgres migrations table, but its manifest doesn't say its migrations are drizzle on Postgres.`,
+        { fix: "ask the maintainer to publish a release with supported migrations" },
+      );
+    }
+    if (dirName === undefined && packsDrizzlePostgres(manifest)) {
+      throw new EveryAppError(
+        "RELEASE_INVALID",
+        `${tarball}'s manifest doesn't say where its Postgres migrations are; a release keeps them in ${RELEASE_MIGRATIONS_DIR}/.`,
+        { fix: "ask the maintainer to publish a release with supported migrations" },
+      );
+    }
+    const opened = { dir, release, manifest, origin, cleanup };
+    if (packsDrizzlePostgres(manifest)) releaseDrizzleMigrationsTable(opened);
+    return opened;
   } catch (error) {
     await cleanup();
     throw error;
@@ -332,8 +407,8 @@ function refusedManifest(
     {
       fix:
         origin.kind === "github"
-          ? `the app needs a new release: ask the maintainers of https://github.com/${origin.repo}, or clone it and run ${CLI} deploy from its directory`
-          : `the app needs a new release, built with everyapp ${cliVersion}`,
+          ? `ask the maintainers of https://github.com/${origin.repo} to rebuild and publish a release with everyapp ${cliVersion}`
+          : `ask the maintainer to rebuild and publish a release with everyapp ${cliVersion}`,
       data: { builtWith: release.cliVersion, cliVersion },
     },
   );
@@ -343,7 +418,7 @@ function refusedManifest(
  * The release `source` names (`everyapp install <source>`), downloaded and
  * opened: a GitHub repository's latest release (or `/releases/tag/<tag>`),
  * a tarball's HTTPS URL, or a local tarball. A repository that publishes
- * none is never built from its source here: whoever deploys it clones it.
+ * none needs a release from its maintainer.
  */
 export async function fetchAppRelease(
   source: string,
@@ -364,8 +439,10 @@ export async function fetchAppRelease(
     if (repo && error instanceof EveryAppError && error.code === "RELEASE_NOT_FOUND") {
       throw new EveryAppError(
         "NO_RELEASE",
-        `${repo.repo} publishes no everyapp release${repo.tag ? ` ${repo.tag}` : ""}\nIts GitHub releases have no ${APP_RELEASE_TARBALL}.`,
-        { fix: `clone it, run pnpm install in it, then ${CLI} deploy from its directory` },
+        `Couldn't find a public ${APP_RELEASE_TARBALL} for ${repo.repo} ${repo.tag ? `release ${repo.tag}` : "(latest release)"}`,
+        {
+          fix: `ask the maintainer to run everyapp release and attach ${APP_RELEASE_TARBALL} to the GitHub release. In GitHub Actions, they can use everyapp release --publish.`,
+        },
       );
     }
     throw error;

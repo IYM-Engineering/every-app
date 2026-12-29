@@ -36,7 +36,8 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { OutputWorkerSchema } from "@cloudflare/config";
+import { BuildOutputWorkerConfigSchema } from "@cloudflare/config";
+import { upgradeWorkerConfig, type BuildOutputVersion } from "@every-app/perimeter/install";
 import {
   everyAppAuxiliaryWorker,
   everyAppWorker,
@@ -44,6 +45,7 @@ import {
 import { APP_BINDING_PREFIX } from "@every-app/perimeter/manifest";
 import { FakeCf, type FakeCfResponse, type RecordedCfCall } from "@/lib/cf/fakeCf";
 import { loadEveryAppManifest, type EveryAppCliManifest } from "@/lib/manifest";
+import { bodyJson } from "./cfBody";
 import { createSqliteD1, sqliteD1Script, type SqliteD1 } from "./sqliteD1";
 import { FakeCloudflareApi, type FakeDispatchNamespace } from "./fakeCloudflareApi";
 
@@ -75,6 +77,7 @@ interface FakeDnsRecord {
   name: string;
   type: string;
   content: string;
+  proxied?: boolean;
   /** Given when first listed, so a delete finds the record. */
   id?: string;
 }
@@ -125,6 +128,7 @@ interface FakeHyperdrive {
   password: string;
   /** As the API keeps it: absent until a body sets it (Cloudflare caches by default). */
   caching?: { disabled?: boolean };
+  origin_connection_limit?: number;
 }
 
 /** A Vectorize index as the API keeps it: its shape, fixed at creation. */
@@ -294,8 +298,8 @@ const INSTANCE_STATUS: Record<string, string> = {
   restart: "queued",
 };
 
-const WORKERS_OUTPUT = ".cloudflare/output/v0/workers";
-const WORKER_CONFIG = `${WORKERS_OUTPUT}/default/worker.config.json`;
+/** The Build Output's version directories, under the root it was built in. */
+const BUILD_OUTPUT = ".cloudflare/output";
 
 function cfError(message: string): FakeCfResponse {
   return { exitCode: 1, stderr: `┌ Error\n│ ${message}\n└\n` };
@@ -349,7 +353,7 @@ export function customDomainsSkipped(
 }
 
 /** The DNS record Cloudflare keeps at a Workers Custom Domain (listed as such, proxied). */
-const PLACEHOLDER_RECORD = { type: "AAAA", content: "100::" } as const;
+const PLACEHOLDER_RECORD = { type: "AAAA", content: "100::", proxied: true } as const;
 
 const isPlaceholderRecord = (record: FakeDnsRecord) =>
   record.type === PLACEHOLDER_RECORD.type && record.content === PLACEHOLDER_RECORD.content;
@@ -379,6 +383,12 @@ function flag(args: string[], name: string): string | undefined {
 
 export class FakeCloudflare {
   readonly accountId = ACCOUNT_ID;
+  /**
+   * What `cf build` writes: v1, as cf 1.0 does; v0 for an app that pins a
+   * cf beta. `cf deploy` of the CLI's own cf (a release) refuses v0, as
+   * cf 1.0 does; an app's own cf deploys what it built.
+   */
+  buildOutputVersion: BuildOutputVersion = "v1";
   readonly cf = new FakeCf();
   readonly databases = new Map<string, { name: string; db: SqliteD1 }>();
   readonly namespaces = new Map<string, { title: string }>();
@@ -423,6 +433,21 @@ export class FakeCloudflare {
   readonly queueHandlerMissing = new Set<string>();
   /** Vectorize indexes by name. */
   readonly vectorizeIndexes = new Map<string, FakeVectorizeIndex>();
+  readonly catalogs = new Map<
+    string,
+    {
+      id?: string;
+      status: "active" | "inactive";
+      tables?: Set<string>;
+    }
+  >();
+  private catalogsEnabled = 0;
+  readonly accountTokens = new Map<string, { name: string; value: string; policies: unknown }>();
+  private accountTokensMade = 0;
+  readonly pipelineStreams = new Map<string, { id: string; name: string } & Record<string, unknown>>();
+  readonly pipelineSinks = new Map<string, { id: string; name: string } & Record<string, unknown>>();
+  readonly pipelineSinkTokens = new Map<string, string>();
+  readonly pipelines = new Map<string, { id: string; name: string; sql: string; sinkVersion?: number }>();
   /** AI Gateways by id, as `cf ai-gateway gateways get` prints each. */
   readonly aiGateways = new Map<string, Record<string, unknown>>();
   readonly deploys: RecordedDeploy[] = [];
@@ -460,6 +485,10 @@ export class FakeCloudflare {
   ];
   /** The zones' records: the operator's, and each Custom Domain's own placeholder (`AAAA 100::`). */
   readonly dnsRecords: FakeDnsRecord[] = [];
+  /** A test's refusal of `cf dns records create` (a token without DNS Edit). */
+  dnsWriteRefused?: () => ReturnType<typeof cfError> | undefined;
+  /** Workers routes, by pattern: the Worker each sends its requests to. */
+  readonly routes = new Map<string, string>();
   /**
    * Whether the account has registered its workers.dev subdomain. Without
    * one, cf's deploy puts the version live and publishes its Custom
@@ -539,11 +568,24 @@ export class FakeCloudflare {
             .filter(
               (record) =>
                 record.zoneId === flag(call.args, "-z") &&
-                record.name === flag(call.args, "--name-exact"),
+                record.name.toLowerCase().endsWith(flag(call.args, "--name-endswith") ?? "") &&
+                // Without an exact name, return the matching records on the first page.
+                (flag(call.args, "--name-exact") === undefined
+                  ? (flag(call.args, "--page") ?? "1") === "1"
+                  : record.name === flag(call.args, "--name-exact")),
             )
             .map((record) => ({ ...record, id: (record.id ??= `record-${(this.counter += 1)}`) })),
         ),
       }))
+      .on(["dns", "records", "create"], (call) => {
+        const zoneId = flag(call.args, "-z")!;
+        const refused = this.dnsWriteRefused?.();
+        if (refused) return refused;
+        const body = JSON.parse(flag(call.args, "--body") ?? "{}") as Omit<FakeDnsRecord, "zoneId">;
+        const record = { ...body, zoneId, id: `record-${(this.counter += 1)}` };
+        this.dnsRecords.push(record);
+        return { stdout: JSON.stringify(record) };
+      })
       .on(["dns", "records", "delete"], (call) => {
         const declined = unconfirmed(call, "This permanently deletes the DNS record.");
         if (declined) return declined;
@@ -695,21 +737,19 @@ export class FakeCloudflare {
         };
       })
       // Like the API: one new version of the live one with every change.
-      .on(["workers", "secrets", "bulk"], (call) => {
+      .on(["workers", "secrets", "bulk-edit"], (call) => {
         const workerName = flag(call.args, "--worker")!;
         const worker = this.workers.get(workerName);
         if (!worker) {
           return cfError("This Worker does not exist on your account. [code: 10007]");
         }
-        // Like the API: the patch is read as JSON only from `--body @<file>`
-        // (`--file` uploads an octet stream), under `secrets`, each entry
-        // naming itself; anything else is a patch of nothing.
-        const body = flag(call.args, "--body") ?? "";
-        const patch = body.startsWith("@")
-          ? (JSON.parse(call.files[path.basename(body.slice(1))]!) as {
-              secrets?: Record<string, { name: string; type: string; text: string } | null>;
-            })
-          : {};
+        // Like the API: the patch is read as JSON from `--body` under
+        // `secrets`, each entry naming itself; anything else is a patch of
+        // nothing.
+        const patch =
+          bodyJson<{
+            secrets?: Record<string, { name: string; type: string; text: string } | null>;
+          }>(call) ?? {};
         const secrets = { ...worker.secrets };
         for (const [name, change] of Object.entries(patch.secrets ?? {})) {
           if (change === null) delete secrets[name];
@@ -754,6 +794,10 @@ export class FakeCloudflare {
         if (!this.workers.has(name)) {
           return cfError("This Worker does not exist on your account. [code: 10007]");
         }
+        // Its routes go with it.
+        const dropRoutes = () => {
+          for (const [pattern, worker] of [...this.routes]) if (worker === name) this.routes.delete(pattern);
+        };
         // As the API: a Worker that consumes a queue stays, references or not.
         if (this.consumedBy(name).length > 0) {
           return apiError(
@@ -772,6 +816,7 @@ export class FakeCloudflare {
           );
         }
         this.workers.delete(name);
+        dropRoutes();
         // Its Custom Domains go with it, and their records (their certificate packs stay).
         for (const [host, worker] of [...this.customDomains]) {
           if (worker === name) this.dropCustomDomain(host);
@@ -823,6 +868,20 @@ export class FakeCloudflare {
       .on(["secrets-store"], (call) => this.secretsStoreCommand(call))
       .on(["queues"], (call) => this.queuesCommand(call))
       .on(["vectorize"], (call) => this.vectorizeCommand(call))
+      .on(["basin-catalog"], (call) => this.catalogCommand(call))
+      .on(["accounts", "tokens", "create"], (call) => {
+        const body = bodyJson<{ name: string; policies: unknown }>(call)!;
+        const id = (this.accountTokensMade += 1).toString(16).padStart(32, "0");
+        const value = `account-token-${this.accountTokensMade}`;
+        this.accountTokens.set(id, { name: body.name, value, policies: body.policies });
+        return { stdout: JSON.stringify({ ...body, id, value }) };
+      })
+      .on(["accounts", "tokens", "delete"], (call) => {
+        const id = call.args[3]!;
+        if (!this.accountTokens.delete(id)) return apiError(1003, "Token not found", "404 Not Found", `tokens/${id}`);
+        return { stdout: "{}" };
+      })
+      .on(["pipelines"], (call) => this.pipelinesCommand(call))
       .on(["ai-gateway", "gateways"], (call) => this.aiGatewayCommand(call))
       .on(["email-routing"], (call) => this.emailRoutingCommand(call))
       .on(["zero-trust"], (call) => this.zeroTrustCommand(call))
@@ -867,6 +926,30 @@ export class FakeCloudflare {
       .filter(([, worker]) => worker === "every-app-gateway")
       .map(([host]) => host)
       .sort();
+  }
+
+  /**
+   * Make the account what a Gateway installed before the apps' wildcard
+   * address left: no wildcard record and no route, and each of `appHosts` a
+   * Custom Domain on the Gateway Worker next to its own host, with its
+   * placeholder record and certificate pack. The install row is the
+   * test's to write (`appWildcard: false`, `liveDomains` with the hosts).
+   */
+  publishAsBeforeWildcard(
+    base: string,
+    appHosts: readonly string[],
+    gatewayWorker = "every-app-gateway",
+  ): void {
+    for (let i = this.dnsRecords.length - 1; i >= 0; i -= 1) {
+      if (this.dnsRecords[i]!.name === `*.${base}`) this.dnsRecords.splice(i, 1);
+    }
+    for (const [pattern, worker] of [...this.routes]) {
+      if (worker === gatewayWorker) this.routes.delete(pattern);
+    }
+    const own = [...this.customDomains]
+      .filter(([, worker]) => worker === gatewayWorker)
+      .map(([host]) => host);
+    this.publishDomains(gatewayWorker, [...new Set([...own, ...appHosts])]);
   }
 
   /** The app Workers the live gateway binds (a named Gateway's: pass its Worker). */
@@ -953,11 +1036,7 @@ export class FakeCloudflare {
       }
     }
     const zt = this.zeroTrust;
-    const body = (): Record<string, any> | null => {
-      const file = flag(call.args, "--body") ?? "";
-      if (!file.startsWith("@")) return null;
-      return JSON.parse(call.files[path.basename(file.slice(1))]!);
-    };
+    const body = (): Record<string, any> | null => bodyJson(call);
     const page = () => Number(flag(call.args, "--page") ?? "1");
     const list = (items: unknown[]) => ({ stdout: JSON.stringify(page() === 1 ? items : []) });
     const now = () => this.clock();
@@ -1179,11 +1258,7 @@ export class FakeCloudflare {
       enabled: routing.enabled,
       status: routing.enabled ? "ready" : "unconfigured",
     });
-    const body = (): Omit<FakeEmailRule, "id"> | null => {
-      const file = flag(call.args, "--body") ?? "";
-      if (!file.startsWith("@")) return null;
-      return JSON.parse(call.files[path.basename(file.slice(1))]!);
-    };
+    const body = (): Omit<FakeEmailRule, "id"> | null => bodyJson(call);
     const checkWorker = (rule: Omit<FakeEmailRule, "id">): FakeCfResponse | null => {
       for (const action of rule.actions) {
         const worker = action.type === "worker" ? action.value?.[0] : undefined;
@@ -1629,12 +1704,11 @@ export class FakeCloudflare {
       };
     }
     if (action === "create") {
-      const file = flag(call.args, "--body") ?? "";
-      if (!file.startsWith("@")) return cfError("A body is required");
-      const request = JSON.parse(call.files[path.basename(file.slice(1))]!) as {
+      const request = bodyJson<{
         name?: string;
         config?: { dimensions?: number; metric?: string; preset?: string };
-      };
+      }>(call);
+      if (request === null) return cfError("A body is required");
       const name = request.name ?? "";
       if (!/^[a-z][a-z0-9-]{0,63}$/.test(name)) {
         return apiError(3001, `vectorize.index.invalid_name - Index name "${name}"`, "400 Bad Request", "vectorize/v2/indexes");
@@ -1671,6 +1745,135 @@ export class FakeCloudflare {
     return cfError(`unknown command vectorize ${action}`);
   }
 
+  private catalogCommand(call: RecordedCfCall): FakeCfResponse {
+    const [, action] = call.args;
+    const bucket = call.args[2]!;
+    const catalog = this.catalogs.get(bucket);
+    if (action === "enable") {
+      if (!this.buckets.has(bucket)) {
+        return apiError(10006, "The specified bucket does not exist.", "404 Not Found", `basin-catalog/${bucket}`);
+      }
+      const id = catalog?.id ?? `catalog-${(this.catalogsEnabled += 1)}`;
+      this.catalogs.set(bucket, { ...catalog, id, status: "active" });
+      return { stdout: JSON.stringify({ id, name: `${ACCOUNT_ID}_${bucket}` }) };
+    }
+    if (action === "namespaces" && call.args[2] === "tables" && call.args[3] === "get") {
+      const tables = this.catalogs.get(flag(call.args, "--bucket-name")!)?.tables;
+      const table = `${flag(call.args, "--namespace")}.${call.args[4]}`;
+      if (!tables?.has(table)) return apiError(40404, "Table not found", "404 Not Found", `basin-catalog/tables/${table}`);
+      return { stdout: JSON.stringify({ name: call.args[4] }) };
+    }
+    if (!catalog) return apiError(40401, "Warehouse not found", "404 Not Found", `basin-catalog/${bucket}`);
+    if (action === "get") {
+      return {
+        stdout: JSON.stringify({
+          bucket,
+          id: catalog.id ?? `catalog-of-${bucket}`,
+          name: `${ACCOUNT_ID}_${bucket}`,
+          status: catalog.status,
+          catalog_uri: `https://catalog.cloudflarestorage.com/${ACCOUNT_ID}/${bucket}`,
+        }),
+      };
+    }
+    return cfError(`unknown command basin-catalog ${action}`);
+  }
+
+  private pipelinesCommand(call: RecordedCfCall): FakeCfResponse {
+    const kind = call.args[1] === "streams" || call.args[1] === "sinks" ? call.args[1] : null;
+    const action = kind ? call.args[2] : call.args[1];
+    const sinkOf = (pipeline: { sql: string }) => {
+      const name = /^INSERT INTO (\S+) /.exec(pipeline.sql)?.[1];
+      return [...this.pipelineSinks.values()].find((sink) => sink.name === name);
+    };
+    if (kind === "sinks" && action === "update") {
+      const sink = this.pipelineSinks.get(call.args[3]!);
+      if (!sink) return apiError(1000, "Not found", "404 Not Found", `pipelines/v1/sinks/${call.args[3]}`);
+      const { config: update, ...rest } = bodyJson<Record<string, unknown>>(call) ?? {};
+      if (Object.keys(rest).length > 0) return apiError(2, `Unrecognized key: "${Object.keys(rest)[0]}"`, "400 Bad Request", "pipelines/v1/sinks");
+      const { token, rolling_policy: rolling, ...other } = (update ?? {}) as Record<string, unknown>;
+      if (Object.keys(other).length > 0) return apiError(2, `Unrecognized key: "${Object.keys(other)[0]}"`, "400 Bad Request", "pipelines/v1/sinks");
+      if (token !== undefined) this.pipelineSinkTokens.set(sink.id, String(token));
+      const config = sink["config"] as Record<string, unknown>;
+      if (rolling) config["rolling_policy"] = { ...(config["rolling_policy"] as object), ...(rolling as object) };
+      sink["version"] = Number(sink["version"]) + 1;
+      return { stdout: JSON.stringify(sink) };
+    }
+    if (!kind && (action === "get" || action === "update-tables")) {
+      const pipeline = this.pipelines.get(call.args[2]!);
+      if (!pipeline) return apiError(1000, "Not found", "404 Not Found", `pipelines/v1/pipelines/${call.args[2]}`);
+      const latest = Number(sinkOf(pipeline)?.["version"]);
+      if (action === "update-tables") pipeline.sinkVersion = latest;
+      const stream = /\bFROM (\w+)/.exec(pipeline.sql)?.[1];
+      const tables = [
+        ...[...this.pipelineStreams.values()]
+          .filter((entry) => entry.name === stream)
+          .map((entry) => ({ id: entry.id, name: entry.name, type: "stream", version: 1, latest: 1 })),
+        ...[sinkOf(pipeline)].flatMap((sink) =>
+          sink ? [{ id: sink.id, name: sink.name, type: "sink", version: pipeline.sinkVersion, latest }] : [],
+        ),
+      ];
+      return { stdout: JSON.stringify({ ...pipeline, tables, outdated: pipeline.sinkVersion !== latest }) };
+    }
+    const store: Map<string, { id: string; name: string }> =
+      kind === "streams" ? this.pipelineStreams : kind === "sinks" ? this.pipelineSinks : this.pipelines;
+    if (action === "list") {
+      const name = flag(call.args, "--name");
+      return { stdout: JSON.stringify([...store.values()].filter((entry) => !name || entry.name === name)) };
+    }
+    if (action === "create") {
+      const { name, ...request } = bodyJson<Record<string, unknown>>(call) ?? {};
+      if ([...store.values()].some((entry) => entry.name === name)) {
+        return apiError(1002, `${String(name)} already exists`, "409 Conflict", "pipelines/v1");
+      }
+      const id = (this.counter += 1).toString(16).padStart(32, "0");
+      if (kind === "sinks") {
+        const { token, ...config } = request["config"] as Record<string, unknown>;
+        const catalog = this.catalogs.get(String(config["bucket"]));
+        if (catalog?.status !== "active") {
+          return apiError(1004, "R2 Data Catalog is not enabled on the bucket", "400 Bad Request", "pipelines/v1/sinks");
+        }
+        const table = `${String(config["namespace"])}.${String(config["table_name"])}`;
+        if (catalog.tables?.has(table)) {
+          return apiError(1002, `Table ${table} already exists`, "409 Conflict", "pipelines/v1/sinks");
+        }
+        // Seen on a real account, 2026-12-19: a sink refuses a token whose catalog permission is on the bucket.
+        const made = [...this.accountTokens.values()].find((entry) => entry.value === token);
+        const policies = (made?.policies ?? []) as { resources: Record<string, string>; permission_groups: { id: string }[] }[];
+        const catalogWriteOnAccount = policies.some(
+          (policy) =>
+            policy.resources[`com.cloudflare.api.account.${String(config["account_id"])}`] === "*" &&
+            policy.permission_groups.some((group) => group.id === "d229766a2f7f4d299f20eaa8c9b1fde9"),
+        );
+        if (made && !catalogWriteOnAccount) {
+          return apiError(1012, "the provided token is not authorized the provided bucket or account_id", "422 Unprocessable Entity", "pipelines/v1/sinks");
+        }
+        catalog.tables = new Set([...(catalog.tables ?? []), table]);
+        this.pipelineSinkTokens.set(id, String(token));
+        request["config"] = config;
+      }
+      const entry = { id, name: String(name), ...request } as { id: string; name: string; sql: string; sinkVersion?: number };
+      if (kind === "sinks") Object.assign(entry, { version: 1 });
+      if (!kind) entry.sinkVersion = Number(sinkOf(entry)?.["version"]);
+      store.set(id, entry);
+      return { stdout: JSON.stringify(entry) };
+    }
+    if (action === "delete") {
+      const declined = unconfirmed(call, "This permanently deletes it.");
+      if (declined) return declined;
+      const id = call.args[kind ? 3 : 2]!;
+      const stream = kind === "streams" ? this.pipelineStreams.get(id)?.name : undefined;
+      if (kind === "sinks" && [...this.pipelines.values()].some((pipeline) => sinkOf(pipeline)?.id === id)) {
+        return apiError(1002, "a pipeline still writes to this sink", "409 Conflict", `pipelines/v1/sinks/${id}`);
+      }
+      if (!store.delete(id)) return apiError(1000, "Not found", "404 Not Found", `pipelines/v1/${id}`);
+      for (const [pipelineId, pipeline] of this.pipelines) {
+        if (stream && /\bFROM (\w+)/.exec(pipeline.sql)?.[1] === stream) this.pipelines.delete(pipelineId);
+      }
+      return { stdout: "" };
+    }
+    return cfError(`unknown command pipelines ${call.args.slice(1, 3).join(" ")}`);
+  }
+
   /**
    * `cf ai-gateway gateways get|list|create|update|delete`. A create or
    * update takes its settings from the `--body @<file>` cf is handed, with
@@ -1681,11 +1884,7 @@ export class FakeCloudflare {
   private aiGatewayCommand(call: RecordedCfCall): FakeCfResponse {
     const action = call.args[2];
     const at = (id?: string) => `ai-gateway/gateways${id ? `/${id}` : ""}`;
-    const body = (): Record<string, unknown> | null => {
-      const file = flag(call.args, "--body") ?? "";
-      if (!file.startsWith("@")) return null;
-      return JSON.parse(call.files[path.basename(file.slice(1))]!) as Record<string, unknown>;
-    };
+    const body = (): Record<string, unknown> | null => bodyJson<Record<string, unknown>>(call);
     const required = [
       "cache_invalidate_on_update",
       "cache_ttl",
@@ -1811,13 +2010,12 @@ export class FakeCloudflare {
       };
     }
     if (action === "create") {
-      const file = flag(call.args, "--body") ?? "";
-      if (!file.startsWith("@")) return cfError("A body is required");
-      const request = JSON.parse(call.files[path.basename(file.slice(1))]!) as Array<{
+      const request = bodyJson<Array<{
         name: string;
         value: string;
         scopes?: string[];
-      }>;
+      }>>(call);
+      if (request === null) return cfError("A body is required");
       const created: Array<ReturnType<typeof shown>> = [];
       for (const entry of request) {
         if ([...store.secrets.values()].some((secret) => secret.name === entry.name)) {
@@ -1846,7 +2044,7 @@ export class FakeCloudflare {
   }
 
   /**
-   * `cf hyperdrive list|create|update|delete`: a create or update reads its
+   * `cf hyperdrive list|create|edit|delete`: a create or edit reads its
    * body from the `--body @<file>` cf is handed, which holds the password.
    */
   private hyperdriveCommand(call: RecordedCfCall): FakeCfResponse {
@@ -1855,16 +2053,17 @@ export class FakeCloudflare {
       name: config.name,
       origin: config.origin,
       caching: { disabled: config.caching?.disabled ?? false },
+      ...(config.origin_connection_limit !== undefined
+        ? { origin_connection_limit: config.origin_connection_limit }
+        : {}),
     });
-    const body = () => {
-      const file = flag(call.args, "--body") ?? "";
-      if (!file.startsWith("@")) return null;
-      return JSON.parse(call.files[path.basename(file.slice(1))]!) as {
+    const body = () =>
+      bodyJson<{
         name?: string;
         origin?: FakeHyperdrive["origin"] & { password: string };
         caching?: FakeHyperdrive["caching"];
-      };
-    };
+        origin_connection_limit?: number;
+      }>(call);
     const action = call.args[1];
     if (action === "list") {
       const perPage = Number(flag(call.args, "--per-page") ?? "20");
@@ -1890,6 +2089,9 @@ export class FakeCloudflare {
         origin,
         password,
         ...(request.caching ? { caching: request.caching } : {}),
+        ...(request.origin_connection_limit !== undefined
+          ? { origin_connection_limit: request.origin_connection_limit }
+          : {}),
       });
       return { stdout: JSON.stringify(listed(id, this.hyperdrive.get(id)!)) };
     }
@@ -1897,7 +2099,7 @@ export class FakeCloudflare {
     const config = this.hyperdrive.get(id);
     if (!config) return cfError(`Hyperdrive config ${id} not found [code: 2005]`);
     // A PATCH: what the body leaves out stays as it was.
-    if (action === "update") {
+    if (action === "edit") {
       const request = body();
       const { password, ...origin } = request?.origin ?? {
         ...config.origin,
@@ -1908,6 +2110,9 @@ export class FakeCloudflare {
         origin,
         password,
         ...(request?.caching ? { caching: request.caching } : {}),
+        ...(request?.origin_connection_limit !== undefined
+          ? { origin_connection_limit: request.origin_connection_limit }
+          : {}),
       });
       return { stdout: JSON.stringify(listed(id, this.hyperdrive.get(id)!)) };
     }
@@ -2025,15 +2230,19 @@ export class FakeCloudflare {
       if (buildEnv === undefined) delete process.env["EVERYAPP_BUILD"];
       else process.env["EVERYAPP_BUILD"] = buildEnv;
     }
-    const out = path.join(cwd, ".cloudflare/output/v0");
-    fs.rmSync(out, { recursive: true, force: true });
+    // cf cleans every version of the Build Output before it writes its own.
+    fs.rmSync(path.join(cwd, BUILD_OUTPUT), { recursive: true, force: true });
+    const out = path.join(cwd, BUILD_OUTPUT, this.buildOutputVersion);
     fs.mkdirSync(path.join(out, "workers/default/bundle/assets"), { recursive: true });
     fs.writeFileSync(
       path.join(out, "config.json"),
-      JSON.stringify({ buildContext: { isPreview: false, mode: "production" } }),
+      JSON.stringify({
+        ...(this.buildOutputVersion === "v1" ? { producer: { name: "@cloudflare/vite-plugin", version: "2.0.1" } } : {}),
+        buildContext: { isPreview: false, mode: "production" },
+      }),
     );
     fs.writeFileSync(
-      path.join(cwd, WORKER_CONFIG),
+      path.join(out, "workers/default/worker.config.json"),
       JSON.stringify({
         ...worker,
         manifest: { type: "partial", mainModule: "index.js", modules: {} },
@@ -2071,21 +2280,31 @@ export class FakeCloudflare {
       this.declineNextDeploy = false;
       return { stdout: "" };
     }
+    // The one version a build left; the CLI's cf (1.0) deploys only v1.
+    const versions = fs.existsSync(path.join(call.cwd!, BUILD_OUTPUT))
+      ? fs.readdirSync(path.join(call.cwd!, BUILD_OUTPUT))
+      : [];
+    if (versions.length !== 1) return cfError(`Expected one Build Output version, found ${versions.join(", ") || "none"}.`);
+    const version = versions[0]!;
+    if (version !== "v1" && (call.cliCf || version !== "v0")) {
+      return cfError(`The Build Output at .cloudflare/output/${version} uses an older format than this reader supports (v1). Rebuild the project.`);
+    }
+    const workers = path.join(call.cwd!, BUILD_OUTPUT, version, "workers");
     // `--worker` picks a Worker by its name, as cf does, not by its directory.
     const selected = flag(call.args, "--worker");
     const config = selected
       ? fs
-          .readdirSync(path.join(call.cwd!, WORKERS_OUTPUT))
+          .readdirSync(workers)
           .map(
             (dir) =>
               JSON.parse(
-                fs.readFileSync(path.join(call.cwd!, WORKERS_OUTPUT, dir, "worker.config.json"), "utf8"),
+                fs.readFileSync(path.join(workers, dir, "worker.config.json"), "utf8"),
               ) as Record<string, any>,
           )
           .find((worker) => worker["name"] === selected)
-      : (JSON.parse(fs.readFileSync(path.join(call.cwd!, WORKER_CONFIG), "utf8")) as Record<string, any>);
+      : (JSON.parse(fs.readFileSync(path.join(workers, "default", "worker.config.json"), "utf8")) as Record<string, any>);
     if (!config) return cfError(`The Build Output has no Worker named "${selected}".`);
-    const parsed = OutputWorkerSchema.safeParse(config);
+    const parsed = BuildOutputWorkerConfigSchema.safeParse(version === "v0" ? upgradeWorkerConfig(config) : config);
     if (!parsed.success) return cfError(`Invalid Build Output: ${parsed.error.message}`);
     const secrets = call.files["secrets.json"]
       ? (JSON.parse(call.files["secrets.json"]) as Record<string, string>)
@@ -2171,6 +2390,7 @@ export class FakeCloudflare {
     const answer = this.afterUpload?.(workerName);
     if (answer) return answer;
     this.publishDomains(workerName, config["domains"]);
+    this.publishRoutes(workerName, config);
     this.putWorkflows(workerName, config);
     const unpublished = this.publishQueueConsumers(workerName, config);
     if (unpublished) return unpublished;
@@ -2178,6 +2398,17 @@ export class FakeCloudflare {
     // here, its version and Custom Domains live.
     if (!this.workersDevSubdomain) return workersDevSubdomainMissing();
     return { stdout: `Current Version ID: ${versionId}` };
+  }
+
+  /** The Worker's routes are its `fetch` triggers, as a whole: one left out goes. */
+  private publishRoutes(workerName: string, config: Record<string, any>): void {
+    const patterns = ((config["triggers"] ?? []) as Array<Record<string, any>>)
+      .filter((trigger) => trigger["type"] === "fetch")
+      .map((trigger) => String(trigger["pattern"]));
+    for (const [pattern, worker] of [...this.routes]) {
+      if (worker === workerName && !patterns.includes(pattern)) this.routes.delete(pattern);
+    }
+    for (const pattern of patterns) this.routes.set(pattern, workerName);
   }
 
   /** A Custom Domain leaves a Worker: its placeholder record goes with it. */

@@ -32,6 +32,7 @@
  * organization and app; limits are the policy's; observability is on.
  */
 import {
+  DISPATCH_APP_TOOLS_PROBLEM,
   GATEWAY_WORKER_NAME,
   WORKER_MANIFEST_BINDING,
   workerManifest,
@@ -131,6 +132,9 @@ export function manifestProblems(
   lookup: CapabilityLookup = CATALOG,
 ): string[] {
   const problems: string[] = [];
+  if (Object.keys(manifest.apps ?? {}).length) {
+    problems.push(DISPATCH_APP_TOOLS_PROBLEM);
+  }
   // The hosted API runs only the lenient validator, so an OAuth provider's
   // entry is held to the strict one's shape here: a list of the provider's
   // own scopes (a value that isn't one reads as absent).
@@ -184,7 +188,7 @@ export function manifestProblems(
     (manifest.migrations?.engine && manifest.migrations.engine !== "drizzle")
   ) {
     problems.push(
-      "its migrations require a source checkout; Gateway app installs support D1 SQL migrations only",
+      "Gateway app installs support D1 SQL migrations only. For Drizzle on Postgres, use everyapp install. For other migrations, ask the maintainer to publish a release with supported migrations.",
     );
   }
   if (manifest.secrets?.length) {
@@ -539,10 +543,13 @@ export function buildUserWorkerMetadata({
       subrequests: target.limits.subrequests,
     },
     tags: [`org-${target.organizationId}`, `app-${target.appId}`, "kind-org"],
+    // Every line the app logs, but no invocation log per request: Workers
+    // Observability bills per line, and Workers metrics count requests.
+    // No traces (off unless asked for), as before.
     observability: {
       enabled: true,
       head_sampling_rate: 1,
-      logs: { enabled: true, invocation_logs: true, head_sampling_rate: 1 },
+      logs: { enabled: true, invocation_logs: false, head_sampling_rate: 1 },
     },
     ...(migrations ? { migrations } : {}),
     ...(target.assetsJwt

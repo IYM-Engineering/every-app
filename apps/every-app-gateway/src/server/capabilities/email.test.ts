@@ -30,19 +30,10 @@ const workerEnv = vi.hoisted(() => ({
 const counters = vi.hoisted(() => new Map<string, number>());
 
 vi.mock("cloudflare:workers", () => ({ env: workerEnv }));
-vi.mock("@/server/repositories/RateLimitCounterRepository", () => ({
-  RateLimitCounterRepository: {
-    read: async (keys: string[]) =>
-      new Map(
-        keys.flatMap((key) =>
-          counters.has(key) ? [[key, counters.get(key)!]] : [],
-        ),
-      ),
-    increment: async (keys: string[]) => {
-      for (const key of keys) counters.set(key, (counters.get(key) ?? 0) + 1);
-    },
-  },
-}));
+vi.mock("@/server/repositories/RateLimitCounterRepository", async () => {
+  const { mailBudget } = await import("@/test/mail-budget");
+  return { RateLimitCounterRepository: mailBudget(counters) };
+});
 
 import { mintIdentityJwt } from "@every-app/sdk/internal";
 import { InMemoryAppRegistry, type RegisteredApp } from "@every-app/perimeter";
@@ -646,6 +637,32 @@ describe("app mail through Resend", () => {
 
   beforeEach(() => {
     workerEnv.RESEND_API_KEY = "re_test_key";
+  });
+
+  it("resolves the RFC Message-ID only for sends requesting reply matching", async () => {
+    const fetchMock = resendAnswer(200, { message_id: "<sent@example.com>" });
+    fetchMock.mockResolvedValueOnce(Response.json({ id: "resend-record" }));
+    const response = await call({
+      body: { ...MESSAGE, resolveMessageId: true },
+    });
+    expect(await response.json()).toEqual({
+      status: "delivered",
+      messageId: "<sent@example.com>",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1]![0]).toBe(
+      "https://api.resend.com/emails/resend-record",
+    );
+  });
+
+  it("keeps a successful send when the key cannot retrieve its Message-ID", async () => {
+    const fetchMock = resendAnswer(403, { name: "restricted_api_key" });
+    fetchMock.mockResolvedValueOnce(Response.json({ id: "resend-record" }));
+    const response = await call({
+      body: { ...MESSAGE, resolveMessageId: true },
+    });
+    expect(await response.json()).toEqual({ status: "delivered" });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("sends through Resend, not the binding, with the app's sender, cc and attachments", async () => {

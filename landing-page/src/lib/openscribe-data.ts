@@ -24,14 +24,19 @@ export type Repo = {
   languages: RepoLanguage[];
 };
 
-type OpenScribeData = {
-  repos: { everyApp: Repo; openScribe: Repo };
+type SiteData = {
+  repos: {
+    everyApp: Repo;
+    openScribe: Repo;
+    openSeo: { url: string; stars: number; label: string };
+  };
 };
 
-const data: OpenScribeData = generated;
+const data: SiteData = generated;
 
 export const EVERY_APP_REPO = data.repos.everyApp;
 export const OPENSCRIBE_REPO = data.repos.openScribe;
+export const OPEN_SEO_REPO = data.repos.openSeo;
 
 // The newest DMG for each chip, redirected by the updates Worker
 // (apps/desktop/updates/index.ts).
@@ -39,6 +44,3 @@ export const DOWNLOAD_URLS = {
   appleSilicon: "https://updates.everyapp.com/mac/download/arm64",
   intel: "https://updates.everyapp.com/mac/download/x64",
 } as const;
-
-// The share card scripts/generate-social-cards.js draws for /openscribe.
-export const OPENSCRIBE_CARD_PATH = "/og/openscribe.png";

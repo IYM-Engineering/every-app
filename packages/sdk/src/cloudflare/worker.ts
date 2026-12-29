@@ -8,11 +8,16 @@ import { DEV_ISSUER, DEV_ORG_ID, DEV_PUBLIC_KEY_PEM } from "../dev/keypair.js";
 // cloudflare.config.ts imports from the Worker).
 import { DEV_GATEWAY_KEYS } from "./catalogSettings.generated.js";
 import {
+  bucketNameFor,
+  catalogBindingFor,
   helperWorkerName,
+  pipelineNamesFor,
+  r2BindingsOf,
   sentinelDeployTarget,
   workflowNameFor,
   type AiGatewayValue,
   type EveryAppDeployTarget,
+  type R2CatalogValue,
 } from "./sentinel.js";
 export { helperWorkerName, workflowNameFor } from "./sentinel.js";
 
@@ -31,6 +36,8 @@ interface HyperdriveResource {
   readonly worker?: string;
   /** Whether Hyperdrive caches its reads (the deploy's concern; "off" by default). */
   readonly caching?: "off" | "default";
+  /** The soft limit on connections Hyperdrive opens to the database (5 or more; the deploy's concern). */
+  readonly originConnectionLimit?: number;
 }
 
 /**
@@ -110,7 +117,15 @@ export interface EveryAppWorkerManifest {
      * R2 buckets every one of the app's Workers binds: `R2` named after the
      * app's Worker, any other binding `<app worker>--<binding>`.
      */
-    r2?: readonly string[];
+    r2?: readonly (
+      | string
+      | {
+          readonly name: string;
+          readonly catalog: object;
+          readonly sql?: boolean;
+        }
+    )[];
+    pipelines?: readonly { readonly name: string }[];
     durableObjects?: readonly ClassResource[];
     workflows?: readonly ClassResource[];
     /** Hyperdrive configs, named `<app worker>--<binding>` by the deploy. */
@@ -323,7 +338,7 @@ export interface EveryAppWorkerOptions<
 // call type-checks the result against the real ones, and `cf` infers the
 // Worker's `Env` from these types, so each binding keeps its own key. The
 // Vite plugin's `auxiliaryWorkers` take `@cloudflare/config`'s
-// `InputWorkerConfig`, the schema's input, which is narrower: there a
+// `WorkerConfig` (1.0; `InputWorkerConfig` before), which is narrower: there a
 // binding names another Worker by name only (packages/cli's
 // sdkWorkerConfig.test.ts pins both).
 export interface TextBinding {
@@ -350,6 +365,10 @@ export interface HyperdriveBinding {
   type: "hyperdrive";
   id: string;
   dev?: { connectionString?: string };
+}
+export interface PipelineBinding {
+  type: "pipeline";
+  streamId: string;
 }
 /** A producer binding to one of the app's queues. */
 export interface QueueBinding {
@@ -501,7 +520,7 @@ export interface VersionMetadataBinding {
   type: "version-metadata";
 }
 /**
- * A binding of any Worker these helpers build, each one `InputWorkerConfig`
+ * A binding of any Worker these helpers build, each one `WorkerConfig`
  * accepts, so a helper Worker's definition passes as the Vite plugin's
  * `auxiliaryWorkers` config. A Durable Object binding names its Worker by
  * name; only the app's own Worker names itself by definition (see
@@ -516,10 +535,12 @@ export type EveryAppBinding =
   | R2Binding
   | HyperdriveBinding
   | QueueBinding
+  | PipelineBinding
   | AiBinding
   | BrowserBinding
   | ImagesBinding
   | VectorizeBinding
+  | JsonBinding<R2CatalogValue>
   | AiGatewayBinding
   | JsonBinding<JsonValue>
   | SendEmailBinding
@@ -548,8 +569,22 @@ type D1Names<M> = M extends { resources: { d1: readonly (infer B)[] } }
 type KvNames<M> = M extends { resources: { kv: readonly (infer B)[] } }
   ? B & string
   : never;
+type CatalogNames<M> = M extends { resources: { r2: readonly (infer B)[] } }
+  ? B extends { name: infer N extends string; catalog: object }
+    ? `${Uppercase<N>}_CATALOG`
+    : never
+  : never;
 type R2Names<M> = M extends { resources: { r2: readonly (infer B)[] } }
-  ? B & string
+  ? B extends { name: infer N extends string }
+    ? N
+    : B & string
+  : never;
+type PipelineNames<M> = M extends {
+  resources: { pipelines: readonly (infer P)[] };
+}
+  ? P extends { name: infer N extends string }
+    ? N
+    : never
   : never;
 type AiNames<M> = M extends { resources: { ai: readonly (infer B)[] } }
   ? B & string
@@ -680,6 +715,10 @@ type ResourceEnv<M, TEntrypoint> = { [B in D1Names<M>]: D1Binding } & {
   [B in KvNames<M>]: KvBinding;
 } & {
   [B in R2Names<M>]: R2Binding;
+} & {
+  [B in CatalogNames<M>]: JsonBinding<R2CatalogValue>;
+} & {
+  [B in PipelineNames<M>]: PipelineBinding;
 } & {
   [B in QueueNames<M>]: QueueBinding;
 } & {
@@ -834,7 +873,7 @@ export interface QueueConsumerTrigger {
   deadLetterQueue?: string;
   maxBatchSize?: number;
   maxBatchTimeout?: number;
-  maxConcurrency?: number | null;
+  maxConcurrency?: number;
   maxRetries?: number;
   retryDelay?: number;
   visibilityTimeoutMs?: number;
@@ -863,9 +902,13 @@ export interface EveryAppWorkerConfig<M, TEntrypoint> {
 }
 
 /**
- * Observability every Every App Worker ships with: logs (with invocation
- * logs), sampled traces and Workers Issues, with query strings redacted so
- * tokens and invitation ids in URLs stay out of logs.
+ * Observability every Every App Worker ships with: what the code logs
+ * (`console.*`, every line), 1% of requests traced, and Workers Issues,
+ * with query strings redacted so tokens and invitation ids in URLs stay
+ * out of logs. No invocation logs (the line Cloudflare adds to every
+ * request, with its URL, status and outcome): Workers Observability bills
+ * per line stored, that line is one per request whatever the code logs,
+ * and Workers metrics already count requests, statuses and errors.
  */
 export const EVERYAPP_OBSERVABILITY: Readonly<EveryAppObservability> =
   Object.freeze({
@@ -874,14 +917,14 @@ export const EVERYAPP_OBSERVABILITY: Readonly<EveryAppObservability> =
     redactQueryString: true,
     logs: Object.freeze({
       enabled: true,
-      invocationLogs: true,
+      invocationLogs: false,
       persist: true,
       headSamplingRate: 1,
     }),
     traces: Object.freeze({
       enabled: true,
       persist: true,
-      headSamplingRate: 0.1,
+      headSamplingRate: 0.01,
     }),
     issues: Object.freeze({ enabled: true }),
   });
@@ -1125,6 +1168,7 @@ export function everyAppWorker<
   addBrowserBindings(env, manifest);
   addImagesBindings(env, manifest);
   addAiGatewayBindings(env, manifest, name, deploy);
+  addPipelineBindings(env, manifest, name, deploy);
   addSendEmailBindings(env, manifest);
   addSecretsStoreBindings(env, manifest, name, deploy);
   addAnalyticsEngineBindings(env, manifest, name);
@@ -1284,6 +1328,7 @@ export function everyAppAuxiliaryWorker<
   addBrowserBindings(env, manifest);
   addImagesBindings(env, manifest);
   addAiGatewayBindings(env, manifest, appWorker, deploy);
+  addPipelineBindings(env, manifest, appWorker, deploy);
   addSecretsStoreBindings(env, manifest, appWorker, deploy);
   addAnalyticsEngineBindings(env, manifest, appWorker);
   addArtifactsBindings(env, manifest, appWorker, deploy);
@@ -1372,10 +1417,21 @@ function storageBindings(
   manifest: EveryAppWorkerManifest,
   appWorker: string,
   deploy: EveryAppDeployTarget | undefined,
-): Record<string, D1Binding | KvBinding | R2Binding | VectorizeBinding> {
+): Record<
+  string,
+  | D1Binding
+  | KvBinding
+  | R2Binding
+  | JsonBinding<R2CatalogValue>
+  | VectorizeBinding
+> {
   const env: Record<
     string,
-    D1Binding | KvBinding | R2Binding | VectorizeBinding
+    | D1Binding
+    | KvBinding
+    | R2Binding
+    | JsonBinding<R2CatalogValue>
+    | VectorizeBinding
   > = {};
   for (const binding of manifest.resources?.d1 ?? []) {
     if (deploy) {
@@ -1406,7 +1462,7 @@ function storageBindings(
   // Deployed, the names the gateway assigns at registration (placeholders
   // until installed); in dev its rule, so a local bucket is named like a
   // deployed one.
-  for (const binding of manifest.resources?.r2 ?? []) {
+  for (const binding of r2BindingsOf(manifest.resources?.r2)) {
     if (env[binding]) {
       throw new Error(
         `r2: ${binding} reuses a binding name the Worker already has.`,
@@ -1420,6 +1476,23 @@ function storageBindings(
     } else {
       env[binding] = { type: "r2", name: bucketNameFor(appWorker, binding) };
     }
+  }
+  for (const entry of manifest.resources?.r2 ?? []) {
+    if (typeof entry === "string") continue;
+    const name = catalogBindingFor(entry.name);
+    if (env[name]) throw new Error(`r2: ${name} reuses a binding name.`);
+    env[name] = {
+      type: "json",
+      value: {
+        accountId: "",
+        warehouse: "",
+        sqlUrl: "",
+        catalogUri: "",
+        bucket: deploy
+          ? provisioned(deploy.resources.r2, entry.name).name
+          : bucketNameFor(appWorker, entry.name),
+      },
+    };
   }
   // Deployed, the index the deploy provisioned (a placeholder until
   // installed); in development the account's index of the dev Worker's
@@ -1532,9 +1605,13 @@ function queueTriggers(
       ...(deadLetterQueue !== undefined
         ? { deadLetterQueue: queueName(appWorker, deadLetterQueue, deploy) }
         : {}),
+      // A null maxConcurrency (scale with the backlog) is cf's default when
+      // unset; cf 1.0's Build Output refuses null itself.
       ...Object.fromEntries(
         QUEUE_CONSUMER_SETTINGS.flatMap((key) =>
-          settings[key] === undefined ? [] : [[key, settings[key]]],
+          settings[key] === undefined || settings[key] === null
+            ? []
+            : [[key, settings[key]]],
         ),
       ),
     });
@@ -1624,6 +1701,27 @@ function addAiGatewayBindings(
       ? { ...provisioned(deploy.resources.aiGateway, binding) }
       : { id: aiGatewayIdFor(appWorker, binding), accountId: "", url: "" };
     env[binding] = { type: "json", value };
+  }
+}
+
+function addPipelineBindings(
+  env: Record<string, EveryAppBinding>,
+  manifest: EveryAppWorkerManifest,
+  appWorker: string,
+  deploy: EveryAppDeployTarget | undefined,
+): void {
+  for (const { name: binding } of manifest.resources?.pipelines ?? []) {
+    if (env[binding]) {
+      throw new Error(
+        `pipelines: ${binding} reuses a binding name the Worker already has.`,
+      );
+    }
+    env[binding] = {
+      type: "pipeline",
+      streamId: deploy
+        ? provisioned(deploy.resources.pipelines, binding).streamId
+        : pipelineNamesFor(appWorker, binding).stream,
+    };
   }
 }
 
@@ -2101,8 +2199,8 @@ function workerNameFor(appId: string): string {
 
 /**
  * Copies of the gateway's naming rules (@every-app/perimeter/manifest's
- * resourceNameFor, bucketNameFor, vectorizeNameFor and storeSecretNameFor):
- * `DB` and `KV` (`R2` for a bucket) take the Worker's name, any other
+ * resourceNameFor, vectorizeNameFor and storeSecretNameFor):
+ * `DB` and `KV` take the Worker's name, any other
  * binding (and every Vectorize index and Secrets Store secret)
  * `<worker>--<binding>`.
  */
@@ -2110,10 +2208,6 @@ function resourceNameFor(workerName: string, binding: string): string {
   return binding === "DB" || binding === "KV"
     ? workerName
     : suffixedName(workerName, binding);
-}
-
-function bucketNameFor(workerName: string, binding: string): string {
-  return binding === "R2" ? workerName : suffixedName(workerName, binding);
 }
 
 /** A copy of @every-app/perimeter/manifest's queueNameFor: `<worker>--<binding>`. */

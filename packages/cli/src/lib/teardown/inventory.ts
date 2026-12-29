@@ -16,6 +16,7 @@
  * it, no warning. Each kind goes out as a `teardown.found` step with its
  * count.
  */
+import { SinkTokenState } from "@every-app/perimeter/install";
 import { belongsToGateway, type GatewayNames } from "@every-app/perimeter/manifest";
 import { accessApplicationNames } from "@/lib/access/applications";
 import { findAccessApplications, type AccessScope } from "@/lib/access/plan";
@@ -38,6 +39,7 @@ import {
 import { listHyperdrive } from "@/lib/cf/hyperdrive";
 import { listQueues } from "@/lib/cf/queues";
 import { listAiGateways } from "@/lib/cf/aiGateway";
+import { DELETION_ORDER, isPipelinePart } from "@/lib/app/pipelineCleanup";
 import { listR2Buckets } from "@/lib/cf/r2";
 import { listSecretsStores, listStoreSecrets } from "@/lib/cf/secretsStore";
 import { listVectorizeIndexes } from "@/lib/cf/vectorize";
@@ -46,6 +48,7 @@ import { D1DatabaseListOutput, KvNamespaceListOutput } from "@/lib/cf/schemas";
 import { listWorkers } from "@/lib/cf/workers";
 import { listWorkflows } from "@/lib/cf/workflows";
 import { listCertificatePacks, packsToDelete, type CertificatePack } from "@/lib/domains/certificates";
+import { appWildcardName } from "@/lib/domains/wildcard";
 import { dnsRecordsAt } from "@/lib/domains/records";
 import { listZones, type Zone } from "@/lib/domains/zones";
 import { errorMessage } from "@/lib/errors";
@@ -155,11 +158,23 @@ export async function inventoryAccount({
   };
 
   // 1. The Gateway's D1: what the registry and the resource ledger name.
-  const databaseId = await read("the Gateway's database", null, () => findGatewayDatabase(cf, names));
+  // Only a confirmed absence is safe. A failed lookup could hide token
+  // IDs and let teardown discard the only revocation record and its bucket.
+  const databaseId = await findGatewayDatabase(cf, names);
   const db = databaseId ? cfD1Database(cf, databaseId) : null;
   const install = db ? await read("the Gateway's install row", null, () => readInstall(db)) : null;
   const appRows = db ? await read("the Gateway's apps", [], () => listAppRows(db)) : [];
-  const recorded = db ? await read("the apps' recorded resources", [], () => readAllRecordedResources(db)) : [];
+  const recorded = db ? await readAllRecordedResources(db) : [];
+  const basinTokens = recorded.flatMap((r) =>
+    r.kind === "basin-token" && r.resourceId
+      ? [{ id: r.resourceId, worker: r.workerName }]
+      : r.kind === "pipeline-token" && r.resourceId
+        ? r.state === SinkTokenState.Revoking
+          ? [{ id: r.resourceId, worker: r.workerName }]
+          : [{ id: r.resourceId, worker: r.workerName, pipeline: r.binding }]
+        : [],
+  );
+  if (basinTokens.length) found("basinTokens", basinTokens.length, basinTokens.map((t) => t.id));
   const recordedNames = (kind: string) =>
     new Set(recorded.filter((resource) => resource.kind === kind).map((resource) => resource.name));
   /** This Gateway's by its names' shape, or recorded in its ledger as one of its apps'. */
@@ -251,6 +266,16 @@ export async function inventoryAccount({
     .filter((name) => ours("vectorize", name))
     .sort();
   found("vectorize", vectorize.length, vectorize);
+  const pipelines = recorded
+    .flatMap((resource) =>
+      isPipelinePart(resource.kind) && resource.resourceId
+        ? [{ part: resource.kind, name: resource.name, id: resource.resourceId, worker: resource.workerName, binding: resource.binding }]
+        : [],
+    )
+    .sort(
+      (a, b) => DELETION_ORDER.indexOf(a.part) - DELETION_ORDER.indexOf(b.part) || a.name.localeCompare(b.name),
+    );
+  found("pipelines", pipelines.length, pipelines.map((resource) => resource.name));
   // 7d. AI Gateways, by id (`<worker>-<binding>` on the default Gateway,
   // `every-app-gateway-<name>-…` on a named one: both every-*).
   const aiGateway = (await read("the AI Gateways", [], () => listAiGateways(cf, EVERY_APP_PREFIX)))
@@ -322,6 +347,8 @@ export async function inventoryAccount({
   if (install) {
     hostnames.add(install.gatewayHost.toLowerCase());
     for (const host of install.liveDomains) hostnames.add(host.toLowerCase());
+    // The apps' wildcard record, which everyapp created (lib/domains/wildcard.ts).
+    if (install.appWildcard) hostnames.add(appWildcardName(install.appBaseDomain.toLowerCase()));
   }
   for (const row of appRows) if (row.hostname) hostnames.add(row.hostname.toLowerCase());
   for (const worker of workers) for (const host of worker.domains) hostnames.add(host);
@@ -406,7 +433,8 @@ export async function inventoryAccount({
 
   // 12. DNS at exactly those names: only what a Workers Custom Domain
   // creates (A, AAAA, CNAME), read again after the Workers go, since a
-  // Custom Domain's record goes with it. everyapp writes no other record,
+  // Custom Domain's record goes with it, and the apps' wildcard record,
+  // which is everyapp's own. everyapp writes no other record,
   // so a zone's MX, TXT, CAA and the rest at the same names (mail, a
   // verification, next to the Custom Domain) are someone else's and kept;
   // Email Routing's own go when it is turned off.
@@ -448,9 +476,11 @@ export async function inventoryAccount({
     d1,
     kv,
     r2,
+    basinTokens,
     hyperdrive,
     queues,
     queueConsumers,
+    pipelines,
     vectorize,
     aiGateway,
     secretsStore,

@@ -14,7 +14,6 @@ gaps are in [docs/security.md](docs/security.md), "Known gaps".
 - [ ] **Close a removed member's WebSockets at once?** Today a socket lasts up to 15 minutes after removal, deactivation or losing the app. Closing it at once needs a Durable Object per organization holding the relays. Worth the Durable Object, or is 15 minutes fine?
 - [ ] **Hosted offboarding.** Should removing a member also end their sessions in that organization, and should Deactivate offer "Clear app access" (default: keep)?
 - [ ] **Where IdP groups come from**, for mapping SSO or Access groups to Gateway groups: the OIDC `groups` scope on the sign-in path, the outer-ring JWT's `custom` claim, or a `/cdn-cgi/access/get-identity` call at sign-in?
-- [ ] **Take Better Auth off the app-host path?** A warm app request waits on three D1 reads in a row (session, user, access row). A direct session reader would cut that, at the cost of a change to identity code.
 - [ ] **Granola for agents: which first?** (a) A curated MCP app over the API key, like DataForSEO, or (b) `mcp add --auth oauth` (built in #938), which brings Granola's own MCP tools and works on its Basic plan.
 - [ ] **Granola personal keys.** A personal key reads one person's notes for every member who can open the app. Say on the provider page that a team should use a workspace key with Public notes only?
 
@@ -81,3 +80,4 @@ gaps are in [docs/security.md](docs/security.md), "Known gaps".
   - Knowledge Base still needs its re-pin; its source repository hasn't been found yet.
 - [ ] **Deploy the usage report receiver before the release that sends** (`apps/telemetry/README.md`, "Deploy": the D1 database, the Worker and `telemetry.everyapp.com` on the main Cloudflare account). Until it is up, Gateways fail quietly and try again the next day.
 - [ ] **A lawyer's hour on usage reports**, as a follow-up after the release (Ben, 2026-11-17: ship, follow up) (`docs/design/2026-11-telemetry.md` section 9, on #1088): GDPR for a one-person Gateway, the zone name Cloudflare adds in transit, whether ePrivacy 5(3) reaches a Worker.
+- [ ] **Say in the agent docs what the launcher's warm-up looks like to an app** (`landing-page/content/agent/identity.md`, left out of the change itself because a merge there publishes everyapp.com): each time someone opens the Gateway, an app's Workers Logs show `GET /__everyapp/warm` answered 401 by `everyApp()`. And decide whether the SDK should answer that path 204 itself, so it stops reading as a refusal.

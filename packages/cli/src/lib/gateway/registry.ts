@@ -89,7 +89,7 @@ export function deployerFor(
 }
 
 /** A registry rule's refusal as the CLI's error (its code and message), anything else as it is. */
-export function asEveryAppError(error: unknown): unknown {
+function asEveryAppError(error: unknown): unknown {
   if (error instanceof RegistrationError) {
     return new EveryAppError(error.code, error.message, {
       retryable: error.status >= 500,
@@ -117,7 +117,7 @@ export const text = (value: unknown): string | null =>
  * An `apps` row with its email configuration columns and the app Worker's
  * recorded secret names (each a JSON string[] or null).
  */
-export type StoredAppRow = AppRow & {
+type StoredAppRow = AppRow & {
   emailSenders: string | null;
   emailInbound: string | null;
   secretNames: string | null;
@@ -216,7 +216,7 @@ function slugify(name: string): string {
  * claim to adopt. Only ever the first organization: two deploys racing to
  * create it make one.
  */
-export async function ensureInstallOrganization(
+async function ensureInstallOrganization(
   db: D1Database,
   name: string,
   now: number,
@@ -375,7 +375,10 @@ WHERE app_row_id = (SELECT id FROM apps WHERE organization_id = ?1 AND app_slug 
   });
   const [hostnameOwners = [], workerNameOwners = []] = await db.run([
     {
-      sql: "SELECT organization_id, app_slug, hostname, worker_name FROM apps WHERE hostname = ?",
+      sql: `SELECT organization_id, app_slug, hostname, worker_name FROM apps WHERE hostname = ?1
+            UNION ALL
+            SELECT a.organization_id, a.app_slug, p.hostname, a.worker_name
+            FROM app_previous_ids p JOIN apps a ON a.id = p.app_row_id WHERE p.hostname = ?1`,
       params: [names.hostname],
     },
     {
@@ -566,7 +569,7 @@ WHERE id = ? AND status = '${DELETED_APP_STATUS}'`,
  * previous hostnames (a renamed app's). The same writes as the gateway's
  * own delete (AppRepository.tombstone).
  */
-export function withoutAppData(
+function withoutAppData(
   app: Pick<AppRow, "id" | "organizationId">,
   now: number,
 ): D1Statement[] {
@@ -608,6 +611,10 @@ WHERE app_row_id = ?2 AND organization_id = ?3 AND revoked_at IS NULL`,
     {
       sql: "DELETE FROM provider_app_access WHERE app_row_id = ?",
       params: [app.id],
+    },
+    {
+      sql: "DELETE FROM app_tool_grants WHERE (caller_id = ?1 OR target_id = ?1) AND organization_id = ?2",
+      params: scoped,
     },
     // A renamed app's previous hostnames stop being served; the ids stay its own.
     {
@@ -850,7 +857,7 @@ function declaresInbound(stored: string | null): boolean {
 }
 
 /** The install organization's row for an app id, tombstones included. */
-async function findAppIn(
+export async function findAppIn(
   db: D1Database,
   appSlug: string,
 ): Promise<{ app: StoredAppRow; organization: Organization } | null> {
@@ -1000,6 +1007,25 @@ WHERE id = ? AND status != '${DELETED_APP_STATUS}'`,
 }
 
 /**
+ * A status check can finish after a deploy or settings edit. Repair only
+ * the same Worker, deployment and names we started checking.
+ */
+export async function refreshAppSecretNames(
+  db: D1Database,
+  app: RegisteredAppInfo & { deployedAt: number | null },
+  names: readonly string[],
+): Promise<void> {
+  const previous = app.secretNames === null ? null : storedSecretNames(app.secretNames);
+  const next = storedSecretNames(names);
+  if (next === previous) return;
+  await db.run([{
+    sql: `UPDATE apps SET secret_names = ?, updated_at = ?
+WHERE id = ? AND worker_name = ? AND status = ? AND deployed_at IS ? AND secret_names IS ?`,
+    params: [next, Date.now(), app.id, app.workerName, app.status, app.deployedAt, previous],
+  }]);
+}
+
+/**
  * The id of the app (deleted ones aside) whose Worker, or one of whose
  * helper Workers (`<worker>--<helper>`), is `workerName`: what a person
  * knows it by.
@@ -1074,9 +1100,9 @@ export async function deleteApp(
   deployer: Deployer,
   now = Date.now(),
   /** The delete goes on to delete the app's Worker and data (`--purge`), for `app.removed`. */
-  { purge = false }: { purge?: boolean } = {},
+  { purge = false, found: read }: { purge?: boolean; found?: Awaited<ReturnType<typeof findAppIn>> } = {},
 ): Promise<RegisteredAppInfo & { alreadyDeleted: boolean }> {
-  const found = await findAppIn(db, appSlug);
+  const found = read === undefined ? await findAppIn(db, appSlug) : read;
   if (found && found.app.tier === PROVIDER_APP_TIER && found.app.status !== DELETED_APP_STATUS) {
     // An MCP app (built in, or a remote server added by URL) has no Worker to delete.
     throw new EveryAppError("APP_NOT_FOUND", `${appSlug} is an MCP app, not an app deployed to this Gateway`, {

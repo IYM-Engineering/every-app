@@ -4,7 +4,7 @@ export const gatewayFlag = {
   kind: "parsed",
   parse: String,
   brief:
-    "The Gateway's URL or name, when your Cloudflare login finds several (default: EVERYAPP_GATEWAY_URL)",
+    "The Gateway's hostname, URL or name, when your Cloudflare login finds several (default: EVERYAPP_GATEWAY_URL)",
   optional: true,
 } as const;
 
@@ -25,7 +25,7 @@ const apiGatewayFlag = {
   kind: "parsed",
   parse: String,
   brief:
-    "The Gateway's URL (default: EVERYAPP_GATEWAY_URL, else the Gateway you signed in to with login --gateway, else the one your Cloudflare login finds; a name picks among several there)",
+    "The Gateway's hostname or URL (default: EVERYAPP_GATEWAY_URL, else the Gateway you signed in to with login --gateway, else the one your Cloudflare login finds; a name picks among several there)",
   optional: true,
 } as const;
 
@@ -70,13 +70,6 @@ export const yesFlag = {
   optional: true,
 } as const;
 
-export const forceDnsFlag = {
-  kind: "boolean",
-  brief:
-    "Publish new hostnames even where a DNS record answers them (one at a hostname is replaced)",
-  optional: true,
-} as const;
-
 /** `setup` and `update`: replace a live Gateway that is newer than the one this run deploys. */
 export const downgradeFlag = {
   kind: "boolean",
@@ -95,7 +88,7 @@ export const unmergedFlag = {
 
 /**
  * What a deploy of an app may take over, with the person's yes: `deploy`
- * and `install` declare all five, and each refusal's `rerun` adds the one
+ * and `install` declare these flags, and each refusal's `rerun` adds the one
  * it needs (TAKEOVER_FLAGS in lib/errors.ts).
  */
 export const appTakeoverFlags = {
@@ -108,11 +101,6 @@ export const appTakeoverFlags = {
     kind: "boolean",
     brief: "Deploy even though Workflows were removed, deleting them and their instances",
     optional: true,
-  },
-  "force-dns": {
-    ...forceDnsFlag,
-    brief:
-      "Publish the app's new hostname even where a DNS record answers it (one at the hostname is replaced)",
   },
   "enable-email-routing": {
     kind: "boolean",
@@ -132,6 +120,20 @@ export const appTakeoverFlags = {
       "Register the providers the app bundles, which tell the Gateway where to send their keys (--yes doesn't)",
     optional: true,
   },
+  "approve-app-tools": {
+    kind: "parsed",
+    parse: String,
+    placeholder: "digest",
+    brief:
+      "Approve the app permissions reviewed in a previous run (--yes doesn't)",
+    optional: true,
+  },
+  "allow-account-wide-key": {
+    kind: "boolean",
+    brief:
+      "Allow the Cloudflare key an app's pipelines need, which can change every app's data catalog in the account: only for an app you trust (--yes doesn't)",
+    optional: true,
+  },
 } as const;
 
 /** The flags of a command that acts on the Gateway. */
@@ -147,9 +149,10 @@ export interface AppDeployFlags extends GatewayCommandFlags {
   yes?: boolean;
   "allow-delete-durable-object-data"?: boolean;
   "allow-delete-workflows"?: boolean;
-  "force-dns"?: boolean;
   "enable-email-routing"?: boolean;
   "replace-mx"?: boolean;
   "register-providers"?: boolean;
+  "approve-app-tools"?: string;
+  "allow-account-wide-key"?: boolean;
   "no-wait"?: boolean;
 }

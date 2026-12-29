@@ -32,6 +32,7 @@ import {
   type EveryAppWorkerReference,
   type HyperdriveBinding,
   type KvBinding,
+  type PipelineBinding,
   type SecretsStoreSecretBinding,
   type SendEmailBinding,
   type QueueBinding,
@@ -1713,10 +1714,13 @@ describe("R2 buckets (resources.r2)", () => {
   it("binds each bucket's placeholder on the app's Worker and every helper", () => {
     const { app, api } = build("production");
     for (const env of [app.env, api.env] as Record<string, unknown>[]) {
-      expect(env["R2"]).toEqual({ type: "r2", name: resourceSentinel("R2") });
+      expect(env["R2"]).toEqual({
+        type: "r2",
+        name: "every-hosted--sentinel",
+      });
       expect(env["MEDIA_FILES"]).toEqual({
         type: "r2",
-        name: resourceSentinel("MEDIA_FILES"),
+        name: "every-hosted--sentinel--media-files",
       });
     }
   });
@@ -2152,6 +2156,84 @@ describe("Vectorize indexes (resources.vectorize)", () => {
   });
 });
 
+describe("Pipelines (resources.pipelines)", () => {
+  const events = {
+    id: "events",
+    resources: {
+      r2: ["FILES", { name: "LAKE", catalog: {} }],
+      pipelines: [
+        {
+          name: "EVENTS",
+          bucket: "LAKE",
+          namespace: "app",
+          table: "events",
+          schema: [{ name: "event", type: "string", required: true }],
+        },
+      ],
+    },
+    workers: [{ name: "ingest" }],
+  } as const;
+
+  const build = (mode: "development" | "production") => {
+    const { entrypoint: _app, ...app } = everyAppWorker({
+      manifest: events,
+      entrypoint,
+      ctx: { mode },
+      root,
+    });
+    const { entrypoint: _helper, ...helper } = everyAppAuxiliaryWorker({
+      manifest: events,
+      worker: "ingest",
+      entrypoint: "/app/src/ingest.ts",
+      ctx: { mode },
+      root,
+    });
+    return { app, helper };
+  };
+
+  it("binds the stream placeholder on every Worker", () => {
+    const { app, helper } = build("production");
+    for (const env of [app.env, helper.env] as Record<string, unknown>[]) {
+      expect(env["EVENTS"]).toEqual({
+        type: "pipeline",
+        streamId: "every-hosted--sentinel--EVENTS",
+      });
+    }
+  });
+
+  it("binds the dev Worker's stream in development", () => {
+    const { app, helper } = build("development");
+    expect(app.env).toMatchObject({
+      EVENTS: { type: "pipeline", streamId: "every_events__events" },
+    });
+    expect((helper.env as Record<string, unknown>)["EVENTS"]).toEqual(
+      (app.env as Record<string, unknown>)["EVENTS"],
+    );
+  });
+
+  it("types the stream under its binding name", () => {
+    const { app } = build("development");
+    expectTypeOf(app.env.EVENTS).toEqualTypeOf<PipelineBinding>();
+  });
+
+  it("refuses a pipeline binding name the Worker has", () => {
+    expect(() =>
+      everyAppWorker({
+        manifest: {
+          ...events,
+          resources: {
+            ...events.resources,
+            pipelines: [{ ...events.resources.pipelines[0], name: "LAKE" }],
+          },
+        },
+        entrypoint,
+        ctx: { mode: "development" },
+        root,
+      }),
+    ).toThrow("pipelines: LAKE reuses a binding name the Worker already has.");
+  });
+});
+
 describe("AI Gateways (resources.aiGateway)", () => {
   const notes = {
     id: "notes",
@@ -2349,7 +2431,6 @@ describe("Queues (resources.queues)", () => {
         maxBatchSize: 5,
         maxBatchTimeout: 2,
         maxRetries: 4,
-        maxConcurrency: null,
         retryDelay: 30,
       },
     ]);

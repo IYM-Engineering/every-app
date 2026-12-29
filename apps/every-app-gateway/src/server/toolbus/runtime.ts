@@ -13,11 +13,13 @@ import { env, waitUntil } from "cloudflare:workers";
 import { logEvent } from "@every-app/perimeter";
 import type {
   ToolBusApp,
+  ToolBusDeps,
   ToolBusHttpHandler,
   ToolCallAuditEvent,
 } from "@every-app/toolbus";
 import { resolveDeploymentMode } from "@/server/deployment-mode";
 import { announceToolCall, toolCallIsEvent } from "@/server/events/tool-events";
+import { RateLimitCounterRepository } from "@/server/repositories/RateLimitCounterRepository";
 import { McpToolCallRepository } from "@/server/repositories/McpToolCallRepository";
 import {
   appFetcherFor,
@@ -52,7 +54,7 @@ export function servedApp(app: ToolBusApp, route: SyncableApp): ToolBusApp {
   return app;
 }
 
-function auditToolCall(event: ToolCallAuditEvent): void {
+export function auditToolCall(event: ToolCallAuditEvent): void {
   // Never the arguments or result: a keyed digest and a size.
   const credentialId = event.credentialId;
   logEvent("mcp.tool_call", {
@@ -92,25 +94,48 @@ function auditToolCall(event: ToolCallAuditEvent): void {
   if (toolCallIsEvent(event)) waitUntil(announceToolCall(event));
 }
 
+/** The same scoped identity, binding, audit and catalog drift handling for
+ * signed-in app callers and the MCP endpoint. */
+export function toolCallDeps(
+  createArgumentsDigester: typeof import("@every-app/toolbus").createArgumentsDigester,
+): ToolBusDeps {
+  return {
+    get signing() {
+      return {
+        privateKeyPem: env.JWT_PRIVATE_KEY,
+        issuer: env.GATEWAY_URL,
+      };
+    },
+    invokeApp: (target, request) => {
+      const app = servedApps.get(target);
+      if (!app) throw new Error(`no route for app "${target.appId}"`);
+      return appFetcherFor(app).fetch(request);
+    },
+    onCatalogDrift: (target) => {
+      const app = servedApps.get(target);
+      if (app) scheduleCatalogResync(app);
+    },
+    audit: auditToolCall,
+    digestArguments: createArgumentsDigester(
+      env.BETTER_AUTH_SECRET,
+      ARGS_DIGEST_CONTEXT,
+    ),
+  };
+}
+
 export function toolBusHttp(): Promise<ToolBusHttpHandler> {
   toolBus ??= import("@every-app/toolbus").then(
     ({ createArgumentsDigester, createToolBusHttp }) =>
       createToolBusHttp({
-        get signing() {
-          return {
-            privateKeyPem: env.JWT_PRIVATE_KEY,
-            issuer: env.GATEWAY_URL,
-          };
+        async reserveListen(holder, limit, until) {
+          const release = await RateLimitCounterRepository.reserveListen(
+            holder,
+            limit,
+            until,
+          );
+          return release ? () => waitUntil(release()) : null;
         },
-        invokeApp: (target, request) => {
-          const app = servedApps.get(target);
-          if (!app) throw new Error(`no route for app "${target.appId}"`);
-          return appFetcherFor(app).fetch(request);
-        },
-        onCatalogDrift: (target) => {
-          const app = servedApps.get(target);
-          if (app) scheduleCatalogResync(app);
-        },
+        ...toolCallDeps(createArgumentsDigester),
         // The workspace tools' handlers (every admin action of the UI on
         // /mcp), loaded with the first call rather than the first request:
         // they pull in every service the admin pages use.
@@ -125,11 +150,6 @@ export function toolBusHttp(): Promise<ToolBusHttpHandler> {
           // provider tools; a hosted one hides the two that write rows.
           providers: registersProviders(),
         },
-        audit: auditToolCall,
-        digestArguments: createArgumentsDigester(
-          env.BETTER_AUTH_SECRET,
-          ARGS_DIGEST_CONTEXT,
-        ),
         ...(listenIntervalsForTests.pollMs
           ? { listenPollMs: listenIntervalsForTests.pollMs }
           : {}),

@@ -23,7 +23,7 @@ Not repeated under each command below:
 - `--json`: NDJSON events on stdout, never prompts.
 - `--verbose`: every step, the detail a result's short form holds back (it then ends `More: --verbose`), the output of what everyapp runs, and stack traces.
 - `--no-color`, `-h`/`--help`, `-v`/`--version`.
-- `--gateway <url|name>`: which Gateway, when the account holds several (default `EVERYAPP_GATEWAY_URL`). On every command that reaches a Gateway. On the commands that call a Gateway tool (`workspace`, `events`, `ai`, `call`) the default is `EVERYAPP_GATEWAY_URL`, else the Gateway you signed in to with `login --gateway`, else the one your Cloudflare login finds.
+- `--gateway <hostname|url|name>`: which Gateway, when the account holds several (default `EVERYAPP_GATEWAY_URL`). A hostname like `apps.example.com` uses HTTPS. On the commands that call a Gateway tool (`workspace`, `events`, `ai`, `call`) the default is `EVERYAPP_GATEWAY_URL`, else the Gateway you signed in to with `login --gateway`, else the one your Cloudflare login finds.
 - `--account-id <id>`: which Cloudflare account, when the login sees several (default `CLOUDFLARE_ACCOUNT_ID`).
 
 ## Commands
@@ -111,7 +111,7 @@ everyapp dev link --gateway https://apps.example.com
 ### `everyapp dev unlink`
 Sign everyapp dev out of a Gateway for this app: revoke the grant there and forget the token.
 
-Revokes the linked dev grant at the Gateway (it also disappears from Your connections there) and removes the token from ~/.config/everyapp/linked-dev.json. If the Gateway can't be reached the token is still forgotten (warning LINKED_DEV_REVOKE_FAILED): revoke it under Your connections.
+Revokes the linked dev grant at the Gateway (it also disappears from Settings → Devices there) and removes the token from ~/.config/everyapp/linked-dev.json. If the Gateway can't be reached the token is still forgotten (warning LINKED_DEV_REVOKE_FAILED): revoke it under Settings → Devices.
 
 ```sh
 everyapp dev unlink --gateway https://apps.example.com
@@ -122,6 +122,11 @@ everyapp dev unlink --gateway https://apps.example.com
 
 ### `everyapp deploy`
 Deploy the app in this directory.
+
+Deploy runs project code on this machine. Confirm you trust the project each time, or pass --trusted-project for a trusted checkout in CI or with --json. For someone else's app, run this outside the project to install its published release.
+```sh
+everyapp install <repository-url>
+```
 
 Deploys the app in this directory as a private Cloudflare Worker defined by cloudflare.config.ts, with cf and your Cloudflare login (or CLOUDFLARE_API_TOKEN), in the Gateway's account:
 1. Registers the app in the Gateway's database, which names its Worker, resources and hostname
@@ -137,14 +142,16 @@ A rename: change id in everyapp.config.ts and list the old one under previousIds
 
 Install and build output goes to a log file. Safe to run again.
 
-Someone else's published app: everyapp install <url>. To publish this one: everyapp release.
+To package this app for others, run everyapp release.
 
 - `--allow-delete-durable-object-data`: Deploy even though Durable Object classes were removed, deleting their data
 - `--allow-delete-workflows`: Deploy even though Workflows were removed, deleting them and their instances
-- `--force-dns`: Publish the app's new hostname even where a DNS record answers it (one at the hostname is replaced)
 - `--enable-email-routing`: Turn on Email Routing for the app's inbound domains that don't route mail yet (locks their MX and SPF records to Cloudflare)
 - `--replace-mx`: Turn on Email Routing even for a domain whose MX records deliver its mail elsewhere (Google Workspace...): they are replaced, and that mail stops arriving there
 - `--register-providers`: Register the providers the app bundles, which tell the Gateway where to send their keys (--yes doesn't)
+- `--approve-app-tools <digest>`: Approve the app permissions reviewed in a previous run (--yes doesn't)
+- `--allow-account-wide-key`: Allow the Cloudflare key an app's pipelines need, which can change every app's data catalog in the account: only for an app you trust (--yes doesn't)
+- `--trusted-project`: Allow this project's config and build scripts to run locally for this deploy (--yes doesn't)
 - `--no-wait`: Don't wait for the app to go live; the Gateway makes it live within a minute, or on its first visit
 - `--yes`: With no Gateway yet, install one at apps.<zone> without asking, and rename the app previousIds names without asking (never Cloudflare's own questions, or replacing a Worker changed outside everyapp)
 
@@ -204,7 +211,7 @@ everyapp db restore --gateway
 ### `everyapp teardown`
 Delete everything EveryApp created in a dedicated test Cloudflare account, or one named Gateway.
 
-For a dedicated test account that live tests install into, over and over: removes every Worker, Workflow, D1 database, KV namespace, R2 bucket, Hyperdrive config, queue, Vectorize index, AI Gateway and Secrets Store secret of the default Gateway's names (every-*, but never another Gateway's: every-app-gateway-<name>... or every-<name>--...), the Gateway's own included, the two Cloudflare Access applications and the allow policy, the Email Routing rules that send mail to those Workers (a catch-all drops mail again, and routing is turned off once no rule and no catch-all of anyone else's needs it), the certificate packs of the hostnames the Gateway published, and the Custom Domain records (A, AAAA, CNAME) left at exactly those names. Never the zone, the Workers Paid subscription, the workers.dev subdomain, the Zero Trust team and its identity providers, a Secrets Store itself, any other DNS record (MX, TXT, CAA...) even at those names, R2 buckets outside the default jurisdiction, or anything whose name isn't the Gateway's and that no app recorded.
+For a dedicated test account that live tests install into, over and over: removes every Worker, Workflow, D1 database, KV namespace, R2 bucket, Hyperdrive config, queue, Pipeline, sink and stream an app recorded, Vectorize index, AI Gateway and Secrets Store secret of the default Gateway's names (every-*, but never another Gateway's: every-app-gateway-<name>... or every-<name>--...), the Gateway's own included, the two Cloudflare Access applications and the allow policy, the Email Routing rules that send mail to those Workers (a catch-all drops mail again, and routing is turned off once no rule and no catch-all of anyone else's needs it), the certificate packs of the hostnames the Gateway published, and the Custom Domain records (A, AAAA, CNAME) left at exactly those names. Never the zone, the Workers Paid subscription, the workers.dev subdomain, the Zero Trust team and its identity providers, a Secrets Store itself, any other DNS record (MX, TXT, CAA...) even at those names, R2 buckets outside the default jurisdiction, or anything whose name isn't the Gateway's and that no app recorded.
 
 Without --gateway it is destructive and exists for dedicated test accounts only. The account must be on the allowlist (EVERYAPP_TEST_ACCOUNTS, or one id per line in ~/.config/everyapp/test-accounts), the run needs CLOUDFLARE_API_TOKEN scoped to that account alone (a token that sees any other account is refused), and an account on the forbidden list (EVERYAPP_FORBIDDEN_ACCOUNTS, or one id per line in ~/.config/everyapp/forbidden-accounts) is refused first, whatever the allowlist says. It reads everything first and shows what it found; then the account id is typed at the terminal, or passed again with --confirm for a run without one. There is no --yes.
 
@@ -230,14 +237,26 @@ Log in to Cloudflare, or sign in to a Gateway with --gateway.
 
 Log in to Cloudflare
 
-At a terminal, Cloudflare's own login runs (open its link and enter the code). Piped, or with --json, the link and code are printed and the run waits for the login to be approved. Already logged in, it says as whom. Unattended runs can set CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID instead.
+At a terminal, Cloudflare's own login runs (open its link and enter the code). Piped, or with --json, the link and code are printed and the run waits for the login to be approved. Already logged in, it says as whom. Unattended runs can set CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID instead. everyapp logout logs out again.
 
 Sign in to a Gateway (--gateway <url>)
 
-The workspace, events, ai and call commands are the Gateway's own tools, run as you. This opens the Gateway's consent page in the browser (under --json the link is in a progress event and the run waits): choose read & write and all apps for the admin commands. The grant is kept in ~/.config/everyapp/gateways.json (0600) and refreshed when stale; revoke it under Your connections there, or with --sign-out. Scripts and CI set EVERYAPP_TOKEN to a personal access token (Manage workspace → Tokens) instead.
+The workspace, events, ai and call commands are the Gateway's own tools, run as you. This opens the Gateway's consent page in the browser (under --json the link is in a progress event and the run waits): choose read & write and all apps for the admin commands. The grant is kept in ~/.config/everyapp/gateways.json (0600) and refreshed when stale; revoke it under Settings → Agents there, or with everyapp logout --gateway <url>. Scripts and CI set EVERYAPP_TOKEN to a personal access token (Settings → Access tokens) instead.
 
 - `--gateway <url>`: Sign in to this Gateway instead: its admin API, which the workspace, events, ai and call commands use
-- `--sign-out`: With --gateway: revoke this machine's sign-in there and forget it
+
+### `everyapp logout`
+Log out of Cloudflare, or sign out of a Gateway with --gateway.
+
+Log out of Cloudflare
+
+Removes the Cloudflare login this machine keeps, the one login, setup, status, deploy and update use. Already logged out, it says so. CLOUDFLARE_API_TOKEN is not a login: while it is set, commands keep working with it, and the result says how to clear it. Gateway sign-ins stay; each one is listed with the command that signs out of it.
+
+Sign out of a Gateway (--gateway <url>)
+
+Revokes the sign-in the workspace, events, ai and call commands use at that Gateway and forgets it here. The Cloudflare login stays.
+
+- `--gateway <url>`: Sign out of this Gateway instead: revoke this machine's sign-in there and forget it
 
 ### `everyapp setup`
 Install or repair the Gateway.
@@ -247,18 +266,17 @@ One command from an empty Cloudflare account (Workers Paid) to a working Gateway
 A fresh install takes 5 to 20 minutes, most of it waiting for you at the owner link: give it a long timeout, or run it in the background and watch its output.
 
 1. Logs in to Cloudflare (cf auth login, or CLOUDFLARE_API_TOKEN) and finds the Gateway in the login's accounts; with none, picks the account to install it in
-2. Picks where the Gateway lives (--domain, or asked): any hostname under one of the account's domains, apps.example.com; apps get one each below it, todo.apps.example.com
-3. Installs the Gateway, or repairs it, and waits for its certificate
+2. Picks a free Gateway hostname (--domain, or asked) under one of the account's domains. Reserve proxied subdomains below it for Gateway apps.
+3. Installs the Gateway, or repairs it, and waits until its address answers
 4. Opens a one-time link to create the owner account and waits up to 15 minutes for it; in CI there is no link, and the run ends with a warning to run setup at a terminal
 5. Puts Cloudflare Access in front of the Gateway (asked at a terminal, Yes by default; with --yes or --json, done without asking). An account with no Zero Trust team needs its name: asked at a terminal, else --team
 
 With --json, a run that stops on something only a person can do exits 2 with action_required. Then: everyapp create ../my-app, cd into it, everyapp dev, everyapp deploy. More: https://everyapp.com/docs/quickstart
 
-- `--domain <value>`: Where the Gateway lives: any hostname under one of the account's domains, e.g. apps.example.com (asked at a terminal)
+- `--domain <value>`: A free Gateway hostname under one of the account's domains, e.g. apps.example.com (asked at a terminal)
 - `--account-id <value>`: The Cloudflare account of the Gateway, or with none yet, the one to install it in (default: CLOUDFLARE_ACCOUNT_ID, or the only one)
 - `--name <name>`: A second Gateway in the same Cloudflare account, by name (1 to 16 lowercase letters or digits)
 - `--release <value>`: The Gateway release to deploy: a GitHub repository URL (its latest release) or release page, a release tarball's URL, or a downloaded every-app-gateway-release.tar.gz (default: this checkout's build, or without a checkout, the published release for this everyapp version)
-- `--force-dns`: Publish new hostnames even where a DNS record answers them (one at a hostname is replaced)
 - `--downgrade`: Replace a live Gateway that is newer than this one (a rollback: the older code goes back, the database keeps its migrations)
 - `--unmerged`: From a checkout: replace the live Gateway even when the checkout has uncommitted Gateway changes or isn't on the remote's main branch
 - `--redeploy` (hidden): Upload the Gateway even when it is up to date (after a change in the dashboard, such as a key rotation)
@@ -274,12 +292,12 @@ Update the Gateway to a newer release.
 Deploys a newer Gateway over the one your Cloudflare login finds, where it is, keeping its data, users and apps. With no Gateway, it stops and says to run everyapp setup.
 
 1. Logs in to Cloudflare (cf auth login, or CLOUDFLARE_API_TOKEN) and finds the Gateway in the login's accounts (--account-id when there is one in more than one)
-2. Upgrades it (migrations first, with a restore point). When it runs that Gateway already, binds and publishes every registered app if the live Gateway doesn't, and otherwise says it is up to date. A live Gateway newer than this one is left alone (GATEWAY_DOWNGRADE) unless --downgrade says to replace it: that is how a rollback goes. The older code goes back and the database keeps its migrations; in a checkout, git pull to go forward
+2. Sets up one shared app address on older Gateways, even on the current release. Keeps individual addresses until the shared address reaches this Gateway over HTTPS.
+3. Upgrades it (migrations first, with a restore point). When it runs that Gateway already, binds and publishes every registered app if the live Gateway doesn't, and otherwise says it is up to date. A live Gateway newer than this one is left alone (GATEWAY_DOWNGRADE) unless --downgrade says to replace it: that is how a rollback goes. The older code goes back and the database keeps its migrations; in a checkout, git pull to go forward
 
 From a checkout, a live Gateway is replaced only by what the remote's main branch holds: an update stops when the Gateway's sources have uncommitted changes (CHECKOUT_UNCOMMITTED) or the commit isn't on origin/main (CHECKOUT_UNMERGED), because a migration it applies can't be taken back. --unmerged deploys it anyway.
 
 - `--release <value>`: The Gateway release to deploy: a GitHub repository URL (its latest release) or release page, a release tarball's URL, or a downloaded every-app-gateway-release.tar.gz (default: this checkout's build, or without a checkout, the published release for this everyapp version)
-- `--force-dns`: Publish new hostnames even where a DNS record answers them (one at a hostname is replaced)
 - `--downgrade`: Replace a live Gateway that is newer than this one (a rollback: the older code goes back, the database keeps its migrations)
 - `--unmerged`: From a checkout: replace the live Gateway even when the checkout has uncommitted Gateway changes or isn't on the remote's main branch
 - `--redeploy` (hidden): Upload the Gateway even when it is up to date (after a change in the dashboard, such as a key rotation)
@@ -288,19 +306,20 @@ From a checkout, a live Gateway is replaced only by what the remote's main branc
 ### `everyapp install <source>`
 Install an app someone published, from GitHub or a release file.
 
-Installs an app release on your Gateway with no checkout of the app, as everyapp deploy would from the app's directory, with nothing to build: <source> is a GitHub repository URL (the everyapp-release.tar.gz on its latest release; …/releases/tag/<tag> for that one), a tarball's HTTPS URL, or a downloaded everyapp-release.tar.gz. The release holds the app's tenant-neutral Build Output, migrations and manifest, checked against its SHA-256. Run it again later to update the app. Its settings are set with everyapp configure <id>; .everyapp/secrets.env in this directory is the deploy's own file, read only for a Hyperdrive app's database URL.
+Installs an app release on your Gateway with no checkout of the app, as everyapp deploy would from the app's directory, with nothing to build: <source> is a GitHub repository URL (the everyapp-release.tar.gz on its latest release; …/releases/tag/<tag> for that one), a tarball's HTTPS URL, or a downloaded everyapp-release.tar.gz. The release holds the app's tenant-neutral Build Output, migrations and manifest, checked against its SHA-256. Run it again later to update the app. Its settings are set with everyapp configure <id>; .everyapp/secrets.env in this directory is the deploy's own file. It gives a Postgres app's migrations POSTGRES_DATABASE_URL; a Hyperdrive config <BINDING>_ORIGIN_URL, or else POSTGRES_DATABASE_URL when it is the app's only one; and a Secrets Store secret <BINDING>=. A drizzle app's Postgres migrations are applied as drizzle-kit migrate applies them.
 
-A repository without a release is never built from its URL: clone it, run pnpm install in it, then everyapp deploy from its directory. Postgres migrations need the app's source, so their releases are refused.
+If a release is missing, ask the maintainer to build it with everyapp release and attach everyapp-release.tar.gz to a GitHub release. In GitHub Actions, the maintainer can use everyapp release --publish. Install never builds the repository from source. Releases can't apply Prisma migrations.
 
 No Gateway in any account the login sees, and none named? At a terminal it offers to install one at apps.<zone> (what everyapp setup does, owner link included), then installs the app; otherwise it stops with action_required install_gateway and the setup command to run.
 
 - `<source>`: The app release to install: a GitHub repository URL (its latest release), a release tarball's URL, or a downloaded everyapp-release.tar.gz
 - `--allow-delete-durable-object-data`: Deploy even though Durable Object classes were removed, deleting their data
 - `--allow-delete-workflows`: Deploy even though Workflows were removed, deleting them and their instances
-- `--force-dns`: Publish the app's new hostname even where a DNS record answers it (one at the hostname is replaced)
 - `--enable-email-routing`: Turn on Email Routing for the app's inbound domains that don't route mail yet (locks their MX and SPF records to Cloudflare)
 - `--replace-mx`: Turn on Email Routing even for a domain whose MX records deliver its mail elsewhere (Google Workspace...): they are replaced, and that mail stops arriving there
 - `--register-providers`: Register the providers the app bundles, which tell the Gateway where to send their keys (--yes doesn't)
+- `--approve-app-tools <digest>`: Approve the app permissions reviewed in a previous run (--yes doesn't)
+- `--allow-account-wide-key`: Allow the Cloudflare key an app's pipelines need, which can change every app's data catalog in the account: only for an app you trust (--yes doesn't)
 - `--no-wait`: Don't wait for the app to go live; the Gateway makes it live within a minute, or on its first visit
 - `--dry-run`: Download and check the release, as an install would before deploying, and deploy nothing: no Gateway and no Cloudflare login
 - `--yes`: With no Gateway yet, install one at apps.<zone> without asking, and rename the app the release's previousIds names without asking (never Cloudflare's own questions, or replacing a Worker changed outside everyapp)
@@ -308,7 +327,7 @@ No Gateway in any account the login sees, and none named? At a terminal it offer
 ### `everyapp deploy-token add`
 Give the Gateway its own Cloudflare token, so it installs apps itself.
 
-Says what to pick, then opens Cloudflare's page for a new account API token when you press Enter (No prints its link), its name and every permission the installer uses filled in (Workers Scripts, D1, Workers KV, R2, Queues, Hyperdrive, Vectorize, AI Gateway, Secrets Store, Access apps, Email Routing Rules and Zone Settings edit; DNS and Zone read). Create it and paste it at the hidden prompt: it is stored on the Gateway as CF_DEPLOY_TOKEN, with BROWSER_APP_INSTALLS=on. Owners and admins then install apps from Admin → Apps → Install app, or a Deploy to EveryApp button, without running deployment commands.
+Says what to pick, then opens Cloudflare's page for a new account API token when you press Enter (No prints its link), its name and every permission the installer uses filled in (Workers Scripts, D1, Workers KV, R2, Queues, Hyperdrive, Vectorize, AI Gateway, Secrets Store, Access apps, Email Routing Rules and Zone Settings edit; DNS and Zone read). Create it and paste it at the hidden prompt: it is stored on the Gateway as CF_DEPLOY_TOKEN, with BROWSER_APP_INSTALLS=on. Owners and admins then install apps from Settings → Installed apps → Install app, or a Deploy to EveryApp button, without running deployment commands.
 
 A Gateway that has a token keeps it: run again, this only turns installs back on. To replace the token: everyapp deploy-token remove, then add.
 
@@ -354,6 +373,7 @@ Show the Gateway, its apps and anything to fix.
 
 One screen: the Gateway's URL and release (and whether this checkout builds it), its owner, the apps its registry lists and whether the live Gateway binds them, each hostname's certificate, any deploy in progress, the settings an app is waiting for (--all lists every setting), and what to run when something is off. With --json, the `done` event's data has all of it, `fixes` included: the one state query an agent needs.
 
+- `--check-dns`: Check for DNS conflicts before updating the Gateway, without changing DNS
 - `--all`: List every app setting, set or not (by default only the ones an app is waiting for)
 
 ### `everyapp delete [<id>]`
@@ -621,7 +641,7 @@ everyapp provider connections --app openmail
 ### `everyapp provider disconnect <id>`
 Remove people's connections to an OAuth provider from the Gateway, or one app's access to them.
 
-The Gateway drops the tokens it held; every app that used the connection gets "not connected" until the person connects again. The CLI holds no token, so the grant stays at the provider until it is revoked there (Disconnect in Connected accounts revokes it from the Gateway). A connection made through Composio holds no token: nothing is left to revoke, and nothing changes at Composio. With --app the connection stays: that app alone loses its access, until the person allows it again.
+The Gateway drops the tokens it held; every app that used the connection gets "not connected" until the person connects again. The CLI holds no token, so the grant stays at the provider until it is revoked there (Disconnect in Settings → Linked accounts revokes it from the Gateway). A connection made through Composio holds no token: nothing is left to revoke, and nothing changes at Composio. With --app the connection stays: that app alone loses its access, until the person allows it again.
 
 ```sh
 everyapp provider disconnect github-oauth --user ben@example.com
@@ -683,7 +703,7 @@ everyapp ai show
 ### `everyapp ai default <provider[/model]|off>`
 Choose the default model (provider and model) for every app that asks for one, or off for the shipped order.
 
-The workspace's one AI setting, the same as Manage workspace → Usage → AI default. The provider id is everything up to the first slash, the model everything after it (a model id may hold slashes); without a model, the provider's catalog model serves. Embeddings always use the provider's catalog model. A provider whose key isn't set is accepted; one the default can't be (an API provider, an entry without an OpenAI-shaped chat route, AI Gateway) is refused by the Gateway. The Gateway reads the change within 30 seconds. The Gateway tool: everyapp_ai_default, run as you.
+The workspace's one AI setting, the same as Settings → Usage & limits → AI default. The provider id is everything up to the first slash, the model everything after it (a model id may hold slashes); without a model, the provider's catalog model serves. Embeddings always use the provider's catalog model. A provider whose key isn't set is accepted; one the default can't be (an API provider, an entry without an OpenAI-shaped chat route, AI Gateway) is refused by the Gateway. The Gateway reads the change within 30 seconds. The Gateway tool: everyapp_ai_default, run as you.
 
 ```sh
 everyapp ai default openrouter
@@ -718,13 +738,16 @@ everyapp ai gateway off
 ### `everyapp mcp add <url>`
 Add any remote MCP server as an MCP app: its tools reach members' AI clients through the Gateway's /mcp.
 
-The Gateway serves the server's tools on its own /mcp under <id>_<tool> names, holding the server's credential itself: every call is attributed to the member, audited and counted (MCP servers added by URL aren't metered: no cap applies), and read tools are told apart from write tools. The owners and the admins can use it at once; an admin grants others in Admin → Apps → Manage access.
+The Gateway serves the server's tools on its own /mcp under <id>_<tool> names, holding the server's credential itself: every call is attributed to the member, audited and counted (MCP servers added by URL aren't metered: no cap applies), and read tools are told apart from write tools. The owners and the admins can use it at once; an admin grants others in Settings → Installed apps → Manage access.
 
-A server that is added already is left as it is: add says where it stands and the one command that fixes it, and at a terminal offers to connect an account to an OAuth one.
+The Gateway checks the server and leaves an existing app unchanged. A server that accepts anonymous requests needs no credential. The Gateway discovers OAuth when the server advertises it. Otherwise, if the server requires a credential, choose --auth or --provider. Use --force only to add the server without credentials.
 
-add looks at the URL once from this machine before writing anything. A server that answers without a credential is added with none. One whose 401 names its OAuth metadata is added with OAuth. One that asks for a credential otherwise is refused (REMOTE_MCP_NEEDS_CREDENTIAL) until you say how it authenticates; --force adds it anyway.
+With --provider <id>, the Gateway uses an existing provider for this host. With --auth bearer, header, query or basic, set the key in a separate terminal command using the setting name printed by add. Type it at the prompt or use --from-env there. For example, for a server added as notes:
+```sh
+everyapp secret set NOTES_MCP_TOKEN
+```
 
-The credential is a provider: the app's own <id>-mcp row, written beside it, or --provider <id> for one the Gateway has (its host must be the URL's). A URL a provider declares as its own MCP server uses that provider's key with no flag. --auth bearer|header|query|basic: a static value, <ID>_MCP_TOKEN. At a terminal add offers to set it (hidden input); --from-env VAR sets it from a variable; later: everyapp secret set NOTES_MCP_TOKEN Once set, add checks it with one tools/list from here. The Gateway sends it only to the URL's host. --auth oauth: the Gateway signs in to the server. add discovers its authorization server and registers a client with it, or, where the server takes client metadata documents instead, gives it the URL of the Gateway's own; for a server that takes neither, register one with the redirect URI add prints and give --client-id (--client-secret-from-env). Each member then connects their own account, at the connect page add prints and opens (--no-open: print only).
+With --auth oauth, the Gateway registers a client automatically. For a client that must be registered manually, use Settings → Installed apps → Add MCP server instead. By default, the Gateway requests every permission the server advertises, including write access. Use --scopes to request fewer. Each member connects their own account at the link printed by add. At a terminal add opens it for a new app unless --no-open.
 
 ```sh
 everyapp mcp add https://mcp.deepwiki.com/mcp
@@ -732,7 +755,7 @@ everyapp mcp add https://mcp.notes.example/mcp --auth bearer
 everyapp mcp add https://treg.to/mcp/
 everyapp mcp add https://api.example.org/mcp --name example --auth header --header X-Api-Key --risk read
 everyapp mcp add https://mcp.linear.app/mcp
-everyapp mcp add https://api.elevenlabs.io/v1/mcp
+everyapp mcp add https://api.elevenlabs.io/v1/mcp --scopes convai_read
 ```
 
 - `<url>`: The server's MCP address (https://, the one URL the Gateway ever sends its credential to)
@@ -742,18 +765,19 @@ everyapp mcp add https://api.elevenlabs.io/v1/mcp
 - `--prefix <value>`: With --auth bearer: the scheme instead of Bearer (Token); with --auth header: what goes before the value
 - `--param <value>`: With --auth query: the query parameter the server reads the credential from (api_key)
 - `--provider <id>`: Use a provider the Gateway has as the credential (provider list names them): an API key, or an OAuth provider; the URL's host must be one of its hosts
-- `--client-id <id>`: With --auth oauth: a client registered with the server by hand, for a server that registers none itself
-- `--client-secret-from-env <VAR>`: --client-id's secret, from this environment variable
+- `--scopes <scope,scope>`: Limit OAuth access to up to 40 comma-separated scopes. Defaults to all advertised scopes.
+- `--client-id <id>`: Retired. Paste a manually registered client in Settings → Installed apps → Add MCP server.
+- `--client-secret-from-env <VAR>`: Retired. Paste the secret with the client in Settings → Installed apps → Add MCP server.
 - `--risk annotations|read|write`: How a tool's risk is decided: from the server's hints, unknown as write (annotations, the default), or every tool read or write
-- `--description <value>`: What the app is for, as Admin → Apps and everyapp_list_apps say it (default: the server's own description)
-- `--from-env <VAR>`: With a static --auth: set the credential from this environment variable (as secret set --from-env)
+- `--description <value>`: What the app is for, as Settings → Installed apps and everyapp_list_apps say it (default: the server's own description)
+- `--from-env <VAR>`: Retired. After adding a static credential, run secret set <NAME> --from-env <VAR>.
 - `--force`: Add a server that asks for a credential with none (its tools won't list until it has one)
 - `--no-open`: Print the OAuth connect page without opening it in the browser
 
 ### `everyapp mcp connect <id>`
 Connect an account to an MCP app that signs in with OAuth, or connect it again: opens the Gateway's connect page.
 
-For an MCP app whose credential is OAuth (mcp list says OAuth: <n> connected). The account is connected in the browser, by whoever signs in to the Gateway there: this command prints the Gateway's connect page and, at a terminal, opens it and waits up to five minutes for the Gateway to record the connection. A tool listing that had failed is then tried again on the next request to /mcp. Connecting again replaces that person's connection: the fix when the server refuses an account that is connected.
+For an MCP app whose credential is OAuth (mcp list says OAuth: <n> connected). The account is connected in the browser, by whoever signs in to the Gateway there: this command prints the Gateway's connect page and, at a terminal, opens it and waits up to five minutes for the Gateway to confirm your own connection. Sign in as the same person in the browser and CLI. Older Gateways may only return the page without waiting. Connecting again replaces that person's connection.
 
 Under --json or with no terminal it prints the page (data.connect.url) and doesn't wait.
 
@@ -767,11 +791,11 @@ everyapp mcp connect https://mcp.linear.app/mcp --no-open
 - `--no-wait`: Don't wait for the account to be connected
 
 ### `everyapp mcp remove <id>`
-Remove an MCP app: it leaves /mcp and Admin → Apps, and everyone's access to it goes.
+Remove an MCP app: it leaves /mcp and Settings → Installed apps, and everyone's access to it goes.
 
 Like deleting an app: the Gateway stops serving its tools within 30 seconds, and everyone's access to it, the personal tokens bound to it, its tools snapshot and its place in AI connections go with it. Adding it again starts fresh. To stop serving it and keep all that, turn it off instead: everyapp mcp off <id>.
 
-Its provider row (<id>-mcp) and the key or client it holds stay, with everyone's OAuth connections; everyapp provider remove <id>-mcp and everyapp secret unset <NAME> clean them up.
+The Gateway cleans up an app's own provider and OAuth connections when safe. Shared credentials stay. Check the result for any settings that need an operator. To revoke access at the source, revoke the grant or key at the provider too.
 
 ```sh
 everyapp mcp remove treg
@@ -782,9 +806,9 @@ everyapp mcp remove treg
 ### `everyapp mcp on <id>`
 Turn an MCP app on: its tools reach members' AI clients through the Gateway's /mcp.
 
-An MCP app is a data provider (DataForSEO, built in) or any remote MCP server added with everyapp mcp add <url>, offered as an app of the Gateway's own with no page and nothing to deploy: the Gateway serves its tools on its /mcp under <id>_<tool> names, with its own key, and counts and audits every call like an app's. It appears under MCP apps in Admin → Apps.
+An MCP app is a data provider (DataForSEO, built in) or any remote MCP server added with everyapp mcp add <url>, offered as an app of the Gateway's own with no page and nothing to deploy: the Gateway serves its tools on its /mcp under <id>_<tool> names, with its own key, and counts and audits every call like an app's. It appears under MCP apps in Settings → Installed apps.
 
-A built-in's first on adds it: the owners and the admins can use it at once, and an admin grants other members with Manage access. On after off serves it again at once, with everyone's access kept. The key is a Gateway setting the tools need (mcp list names it):
+First enable a built-in in the installation workspace. Owners and admins can use it. An admin grants other members with Manage access. On after off serves it again at once, with everyone's access kept. The key is a Gateway setting the tools need (mcp list names it):
 ```sh
 everyapp secret set DATAFORSEO_API_KEY
 ```
@@ -819,7 +843,7 @@ everyapp mcp list
 ### `everyapp mcp show <id>`
 Show an MCP app: its address, credential, status, last tool listing and every tool with its risk.
 
-For a remote server: the URL, how the Gateway authenticates, its provider, whether the key is set (and set for the hosts it has now), or for OAuth who has connected (never a token) and the connect page, the risk default, when the tools were last listed (and the error if that failed), then every tool the server listed: its name on the Gateway, the server's own name, its risk and where that comes from (the server's hint, the app's default, your override), and whether it is on.
+For a remote server: the URL, how the Gateway authenticates, its provider, whether the key is set (and set for the hosts it has now), or for OAuth how many accounts are connected and the connect page, the risk default, when the tools were last listed (and the error if that failed), then every tool the server listed: its name on the Gateway, the server's own name, its risk and where that comes from (the server's hint, the app's default, your override), and whether it is on.
 
 ```sh
 everyapp mcp show treg
@@ -829,9 +853,9 @@ everyapp mcp show dataforseo --json
 - `<id>`: The MCP app (mcp list names them): dataforseo, the id a server was added as, or the server's URL
 
 ### `everyapp mcp refresh [<id>]`
-Drop an MCP app's tools snapshot, so the Gateway lists its tools again.
+Ask the Gateway to refresh an MCP app's tool list.
 
-Only the snapshot goes (the Gateway's copy of the tool list); the app, its access and its settings stay. The Gateway lists the tools again on the next request to its /mcp, or within the hour. Use it after the server changed its tools. With no id it changes nothing and names the apps there are, each with how its last listing went.
+Use this after the server changes its tools. The app, its access and its settings stay. With no id this changes nothing and lists the apps and their last listing errors.
 
 ```sh
 everyapp mcp refresh treg
@@ -931,7 +955,7 @@ everyapp events add https://n8n.example.com/webhook/x --secret-from-env N8N_SECR
 ### `everyapp events list`
 List the organization's subscriptions: where each goes, what it takes, how its last delivery went.
 
-A webhook shows its URL's host and path (never its query or secret); an email one, whom it mails.
+A webhook shows only its host and port. An email subscription shows who receives it.
 
 ```sh
 everyapp events list
@@ -1021,7 +1045,7 @@ everyapp events types
 ### `everyapp telemetry [<on|off|show>]`
 See the daily usage report this Gateway sends Every App, or turn it off.
 
-Once a day a self-hosted Gateway sends Every App a few rounded counts: members, apps, MCP servers, how many people used them, AI tool calls, the version. Never a domain, a name, an email or anything inside an app. `show` prints the exact report that goes next. `off` stops reports at once and deletes the random ID they carried. The same as Manage workspace → Usage reports. The CLI itself sends nothing.
+Once a day a self-hosted Gateway sends Every App a few rounded counts: members, apps, MCP servers, how many people used them, AI tool calls, the version. Never a domain, a name, an email or anything inside an app. `show` prints the exact report that goes next. `off` stops reports at once and deletes the random ID they carried. The same as Settings → General → Data sharing. The CLI itself sends nothing.
 
 To keep reports off on a Gateway from its first minute, run setup with --no-telemetry, or with DO_NOT_TRACK=1 in the shell (update reads it too).
 
@@ -1085,7 +1109,7 @@ The Gateway tool: everyapp_workspace_role (everyapp call everyapp_workspace_role
 ### `everyapp workspace invite <email>`
 Invite someone by email: the Gateway mails the invitation when it can send email.
 
-The answer says whether it was mailed. Where the Gateway sends no email, everyapp workspace invite-link <email> prints the link (under your Cloudflare login), or copy it from Admin → Users.
+The answer says whether it was mailed. Where the Gateway sends no email, everyapp workspace invite-link <email> prints the link (under your Cloudflare login), or copy it from Settings → Members.
 
 ```sh
 everyapp workspace invite ann@example.com
@@ -1100,7 +1124,7 @@ The Gateway tool: everyapp_workspace_invite (everyapp call everyapp_workspace_in
 ### `everyapp workspace invite-link <email|id>`
 Print a new link for a pending invitation, under the Cloudflare login (for a Gateway that sends no email).
 
-The same as Admin → Users → Copy invite link: a new invite link for a pending, unexpired invitation of the install organization, made with your Cloudflare login. Earlier links keep working until the invitation is accepted or canceled. Hand the link to the person yourself.
+The same as Settings → Members → Copy invite link: a new invite link for a pending, unexpired invitation of the install organization, made with your Cloudflare login. Earlier links keep working until the invitation is accepted or canceled. Hand the link to the person yourself.
 
 ```sh
 everyapp workspace invite ann@example.com
@@ -1378,7 +1402,7 @@ The Gateway tool: everyapp_workspace_audit (everyapp call everyapp_workspace_aud
 ### `everyapp workspace tokens`
 Your personal access tokens for the organization (never a token's value).
 
-Tokens are made under Manage workspace → Tokens only.
+Tokens are made under Settings → Access tokens only.
 
 ```sh
 everyapp workspace tokens --all
@@ -1398,6 +1422,34 @@ everyapp workspace token revoke 3f2a…
 The Gateway tool: everyapp_revoke_token (everyapp call everyapp_revoke_token).
 
 - `<id>`: The token's id or name (workspace tokens lists them)
+
+### `everyapp workspace app-permissions [<app>]`
+Browse permissions by app.
+
+Choose an app to see who has access. Select a connection to inspect its permissions. Results come in pages of 10.
+
+```sh
+everyapp workspace app-permissions
+everyapp workspace app-permissions openmail
+everyapp workspace app-permissions openmail --for signals
+```
+
+The Gateway tool: everyapp_my_app_permissions (everyapp call everyapp_my_app_permissions).
+
+- `<app>`: The app that defines the permissions, e.g. openmail
+- `--for <app>`: Show permissions for one connected app, e.g. signals
+- `--after <cursor>`: Continue from the previous page’s nextAfter
+
+### `everyapp workspace app-permission revoke <id>`
+Remove one permission you granted an app.
+
+```sh
+everyapp workspace app-permission revoke 3f2a…
+```
+
+The Gateway tool: everyapp_revoke_app_permission (everyapp call everyapp_revoke_app_permission).
+
+- `<id>`: Permission ID from workspace app-permissions
 
 ### `everyapp workspace connections`
 Your AI connections to the Gateway: which AI app, which apps it may use, read or write.
@@ -1454,9 +1506,9 @@ The Gateway tools: everyapp_workspace_show to read, everyapp_workspace_composio 
 ### `everyapp call [<tool>] [<json>]`
 Call one of the Gateway's tools: every admin action (everyapp_*) and every app's tools.
 
-The Gateway's tools are its one admin API: the same services as Manage workspace and the same tools an AI app gets on <gateway>/mcp, run as you. The workspace, events and ai commands are each one of them; this reaches all of them, and the apps' tools too. The answer is printed as the tool gives it; --json puts it in the done event's data.
+The Gateway's tools are its one admin API: the same services as Settings and the same tools an AI app gets on <gateway>/mcp, run as you. The workspace, events and ai commands are each one of them; this reaches all of them, and the apps' tools too. The answer is printed as the tool gives it; --json puts it in the done event's data.
 
-As whom: EVERYAPP_TOKEN (a personal access token from Manage workspace → Tokens), else the sign-in everyapp login --gateway stored, else a sign-in now in the browser.
+As whom: EVERYAPP_TOKEN (a personal access token from Settings → Access tokens), else the sign-in everyapp login --gateway stored, else a sign-in now in the browser.
 
 ```sh
 everyapp call --list

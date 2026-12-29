@@ -2,9 +2,7 @@
  * The workspace tools: every admin action of the gateway's UI (Admin →
  * Users, Groups, Apps, Usage, Activity, and the organization's name) as a
  * built-in on the gateway's own /mcp, under `everyapp_workspace_*`, plus
- * the four member-level ones a person has on their own account
- * (`everyapp_my_tokens`, `everyapp_revoke_token`, `everyapp_my_connections`,
- * `everyapp_revoke_connection`).
+ * the member's own tokens, AI connections and app permissions.
  *
  * Only the definitions live here (name, title, a description written for
  * an AI client, risk, the lowest role that sees the tool, the input
@@ -248,7 +246,7 @@ export const WORKSPACE_TOOLS: readonly WorkspaceToolDefinition[] = [
     name: "workspace_invite",
     title: "Invite someone",
     description:
-      "Invite an email address to the organization as a member or an admin. Creates the invitation and mails it when the Gateway can send email; the answer says whether it was mailed and never carries the invitation link (an admin copies it from Admin → Users). Refused for an address that is a member or already invited, and once the organization holds 100 pending invitations. Owners and admins.",
+      "Invite an email address to the organization as a member or an admin. Creates the invitation and mails it when the Gateway can send email; the answer says whether it was mailed and never carries the invitation link (an admin copies it from Settings → Members). Refused for an address that is a member or already invited, and once the organization holds 100 pending invitations. Owners and admins.",
     inputSchema: objectWith(
       {
         email: {
@@ -333,7 +331,7 @@ export const WORKSPACE_TOOLS: readonly WorkspaceToolDefinition[] = [
     name: "workspace_reset_email",
     title: "Send a password-reset email",
     description:
-      "Mail a member a password-reset link. The link goes to their inbox, never to you. Refused where the Gateway sends no email (an admin copies a reset link from Admin → Users instead) or password sign-in is off; only for active members of this organization alone, never yourself or an owner. Owners and admins.",
+      "Mail a member a password-reset link. The link goes to their inbox, never to you. Refused where the Gateway sends no email (an admin copies a reset link from Settings → Members instead) or password sign-in is off; only for active members of this organization alone, never yourself or an owner. Owners and admins.",
     inputSchema: objectWith({ user: USER }, ["user"]),
   },
   {
@@ -501,7 +499,7 @@ export const WORKSPACE_TOOLS: readonly WorkspaceToolDefinition[] = [
     name: "workspace_app_cap",
     title: "Cap an app's monthly dollars",
     description:
-      "Set the organization's monthly cap on an app's provider calls (Manage workspace → Usage): `costUsd` in dollars of provider-reported cost (counted only where the provider reports a price: OpenRouter, DataForSEO), or null for none of its own (the workspace default applies); or say the app has no cap whatever the workspace default (`unlimited: true` alone). A cap ends `unlimited`. The app is paused once the cap is reached. Answers the app's own cap (`monthlyCostCapMicros`), `capUnlimited`, and the cap that binds it now with its source (`effectiveMonthlyCostCapMicros`/`costCapSource`: `app`, `default`, or null). Owners and admins.",
+      "Set the organization's monthly cap on an app's provider calls (Settings → Usage & limits): `costUsd` in dollars of provider-reported cost (counted only where the provider reports a price: OpenRouter, DataForSEO), or null for none of its own (the workspace default applies); or say the app has no cap whatever the workspace default (`unlimited: true` alone). A cap ends `unlimited`. The app is paused once the cap is reached. Answers the app's own cap (`monthlyCostCapMicros`), `capUnlimited`, and the cap that binds it now with its source (`effectiveMonthlyCostCapMicros`/`costCapSource`: `app`, `default`, or null). Owners and admins.",
     inputSchema: objectWith(
       {
         app: APP,
@@ -522,7 +520,7 @@ export const WORKSPACE_TOOLS: readonly WorkspaceToolDefinition[] = [
     name: "workspace_cap_default",
     title: "The workspace default cap",
     description:
-      "Set or clear the organization's default monthly cap on provider calls (Manage workspace → Usage → Default monthly cap): what binds every app without a cap or `unlimited` of its own. `costUsd` in dollars of provider-reported cost (counted only where the provider reports a price: OpenRouter, DataForSEO), or null for no default. Answers `defaultMonthlyCostCapMicros`. Owners and admins.",
+      "Set or clear the organization's default monthly cap on provider calls (Settings → Usage & limits → Default monthly cap): what binds every app without a cap or `unlimited` of its own. `costUsd` in dollars of provider-reported cost (counted only where the provider reports a price: OpenRouter, DataForSEO), or null for no default. Answers `defaultMonthlyCostCapMicros`. Owners and admins.",
     inputSchema: objectWith(
       {
         costUsd: COST_USD(
@@ -546,7 +544,7 @@ export const WORKSPACE_TOOLS: readonly WorkspaceToolDefinition[] = [
     name: "ai_default",
     title: "Choose the default model",
     description:
-      "Set the workspace's default model (Admin → Usage → AI default; `everyapp ai default`): the provider id, and optionally the chat model to fill in when an app names none (the provider's catalog model when left out); or clear it (`clear: true`) so the shipped order decides (OpenRouter, Workers AI, OpenAI, Anthropic, Groq, Mistral, Gemini: the first whose key is set). Refused for an API provider, an entry without an OpenAI-shaped chat route (Cohere) or AI Gateway. A provider whose key isn't set is accepted: apps get ai_default_not_configured until the operator sets it from the terminal. Queues ai.default_changed when the choice changed. Owners and admins.",
+      "Set the workspace's default model (Settings → Usage & limits → AI default; `everyapp ai default`): the provider id, and optionally the chat model to fill in when an app names none (the provider's catalog model when left out); or clear it (`clear: true`) so the shipped order decides (OpenRouter, Workers AI, OpenAI, Anthropic, Groq, Mistral, Gemini: the first whose key is set). Refused for an API provider, an entry without an OpenAI-shaped chat route (Cohere) or AI Gateway. A provider whose key isn't set is accepted: apps get ai_default_not_configured until the operator sets it from the terminal. Queues ai.default_changed when the choice changed. Owners and admins.",
     inputSchema: objectWith({
       provider: {
         type: "string",
@@ -762,7 +760,7 @@ export const WORKSPACE_TOOLS: readonly WorkspaceToolDefinition[] = [
     ),
   },
   // Usage reports (https://everyapp.com/docs/telemetry): the Gateway's
-  // daily report to Every App, as Manage workspace → Usage reports shows
+  // daily report to Every App, as Settings → General → Data sharing shows
   // and switches it.
   {
     ...ADMIN_READ,
@@ -971,6 +969,31 @@ export const WORKSPACE_TOOLS: readonly WorkspaceToolDefinition[] = [
     inputSchema: objectWith({ connection: id("The connection's id.") }, [
       "connection",
     ]),
+  },
+  {
+    risk: "read",
+    minRole: "member",
+    name: "my_app_permissions",
+    title: "My app permissions",
+    description:
+      "Browse your permissions by app. Pass app to see which apps have access. Add connectedApp to inspect one connection's permissions and their revocation IDs. Pages contain up to 10 entries. Pass nextAfter as after for more.",
+    inputSchema: objectWith({
+      app: id("The app that defines the permissions, e.g. openmail."),
+      connectedApp: id("An app with access, e.g. signals. Requires app."),
+      after: id("The previous page's nextAfter for the same selection."),
+    }),
+  },
+  {
+    risk: "write",
+    minRole: "member",
+    name: "revoke_app_permission",
+    title: "Revoke one of my app permissions",
+    description:
+      "Remove your permission for one app to use a tool in another app in this workspace. Only you can grant access again in the browser.",
+    inputSchema: objectWith(
+      { id: id("The permission id from everyapp_my_app_permissions.") },
+      ["id"],
+    ),
   },
   ...MCP_APP_TOOLS,
 ];

@@ -40,6 +40,10 @@ import {
 } from "@every-app/perimeter/manifest";
 import {
   BUILD_SENTINEL,
+  catalogBindingFor,
+  catalogOf,
+  r2BindingsOf,
+  r2Sentinel,
   resourceSentinel,
   type EveryAppDeployTarget,
 } from "@every-app/sdk/cloudflare/sentinel";
@@ -205,6 +209,19 @@ function installResource(
 ): void {
   if (binding.type === "json") {
     installAiGateway(name, binding, target);
+    const entry = catalogOf(target.declared?.r2);
+    if (entry && name === catalogBindingFor(entry.name)) {
+      if (!target.resources.catalog)
+        throw new EveryAppError(
+          "INSTALL_INPUTS_MISSING",
+          "Deploy this Basin app with the EveryApp CLI.",
+        );
+      binding["value"] = { ...target.resources.catalog };
+    }
+    return;
+  }
+  if (binding.type === "pipeline") {
+    installPipeline(name, binding, target);
     return;
   }
   if (binding.type === "secrets-store-secret") {
@@ -222,11 +239,16 @@ function installResource(
     return;
   }
   if (!isPlaceholderKind(kind)) return;
-  const placeholder = resourceSentinel(name);
   const field = kind === "kv" || kind === "hyperdrive" ? "id" : "name";
-  if (binding[field] !== placeholder) return;
+  if (
+    binding[field] !== resourceSentinel(name) &&
+    !(kind === "r2" && binding[field] === r2Sentinel(name))
+  )
+    return;
   const resource = target.resources[kind]?.[name];
   if (!resource) {
+    if (kind === "r2" && !r2BindingsOf(target.declared?.r2).includes(name))
+      return;
     throw new EveryAppError(
       "INSTALL_INPUTS_MISSING",
       `The build binds ${RESOURCE_LABELS[kind]} ${name}, which the deploy didn't provision`,
@@ -315,6 +337,23 @@ function installAiGateway(
     accountId: gateway.accountId,
     url: gateway.url,
   };
+}
+
+function installPipeline(
+  name: string,
+  binding: Binding,
+  target: InstallTarget,
+): void {
+  if (binding["streamId"] !== resourceSentinel(name)) return;
+  const pipeline = target.resources.pipelines?.[name];
+  if (!pipeline) {
+    throw new EveryAppError(
+      "INSTALL_INPUTS_MISSING",
+      `The build binds ${RESOURCE_LABELS["pipeline-stream"]} ${name}, which the deploy didn't provision`,
+      { fix: "declare it in everyapp.config.ts's resources.pipelines" },
+    );
+  }
+  binding["streamId"] = pipeline.streamId;
 }
 
 /**

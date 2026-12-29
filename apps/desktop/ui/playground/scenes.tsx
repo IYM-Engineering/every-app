@@ -1,4 +1,4 @@
-import { ArrowLeft, BookA, Mic } from "lucide-react";
+import { ArrowLeftIcon, BookIcon, MicrophoneIcon } from "@phosphor-icons/react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Button } from "../src/components/ui/button";
 import type { ThemePreference } from "../src/lib/theme";
@@ -20,15 +20,24 @@ import {
   SidebarSection,
   TemplatesScreen,
   WelcomeSplash,
+  DictationSetupScreen,
+  DictationScreen,
+  DictationCapsule,
+  DictationCard,
+  type DictationKeyChoice,
+  type DictationSetupProps,
+  type SpeechModelProps,
   type LiveState,
   type MeetingPhase,
   type MeetingScreenProps,
   type OnboardingScreenProps,
   type SidebarProps,
+  type CalendarConnection,
   type TemplatesScreenProps,
-  type TranscriptionTest,
+  type LocalModelView,
 } from "../src/screens";
 import type {
+  ComingUp,
   Levels,
   Loadable,
   MeetingDetail,
@@ -57,6 +66,12 @@ const loading = { status: "loading" } as const;
 const failed = (message: string) => ({ status: "error", message }) as const;
 
 const noop = () => {};
+
+/** The Gateway's own sentence for an OAuth provider with no client (setup-info.ts). */
+const GATEWAY_SETUP =
+  "Google Workspace isn't set up on this Gateway: it needs GOOGLE_WORKSPACE_CLIENT_ID and GOOGLE_WORKSPACE_CLIENT_SECRET. An admin runs: everyapp configure scribe (or an owner or admin adds a client under Settings → Integrations → Providers)";
+const GOOGLE_API_OFF =
+  "Google Calendar API has not been used in project 123456789 before or it is disabled. Enable it by visiting https://console.developers.google.com/apis/api/calendar-json.googleapis.com/overview?project=123456789 then retry.";
 
 /* Fake live data ---------------------------------------------------------- */
 
@@ -115,7 +130,6 @@ function useLive(animate: boolean): LiveState {
       meetingId: "m-live",
       title: "Northwind onboarding call",
       startedAt: mock.liveStartedAt,
-      mode: "realtime",
       mic: "ok",
       system: "ok",
     },
@@ -132,19 +146,31 @@ function Frame({
   children,
   titleBar,
   recording,
+  bottomBar,
   folders = ready(mock.folders),
   banner,
   update,
   moreSections,
   account = mock.account,
+  team,
 }: {
   moreSections?: ReactNode;
   account?: typeof mock.account | null;
+  /** False: no Gateway is connected, so no team (the sidebar's `team`). */
+  team?: boolean;
   current: NavTarget | null;
   children: ReactNode;
   titleBar?: ReactNode;
   /** This Mac is recording; `here` when the scene is the recording meeting's own page. */
-  recording?: (Pick<LiveState, "recording" | "levels" | "elapsedMs"> & { here?: boolean; stopping?: boolean; status?: string; warning?: string }) | null;
+  recording?:
+    | (Pick<LiveState, "recording" | "levels" | "elapsedMs"> & {
+        here?: boolean;
+        stopping?: boolean;
+        status?: string;
+        warning?: string;
+      })
+    | null;
+  bottomBar?: ReactNode;
   folders?: Loadable<typeof mock.folders>;
   banner?: ReactNode;
   update?: SidebarProps["update"];
@@ -160,12 +186,14 @@ function Frame({
     onSearch: noop,
     update,
     moreSections,
+    team,
   };
   return (
     <AppFrame
       sidebar={sidebar}
       titleBar={titleBar}
       banner={banner}
+      bottomBar={bottomBar}
       recorder={
         recording
           ? {
@@ -192,7 +220,7 @@ function Breadcrumb({ children }: { children: ReactNode }) {
   return (
     <div className="flex min-w-0 items-center gap-1 text-[13px] text-muted-foreground">
       <Button variant="ghost" size="icon-sm" aria-label="Back">
-        <ArrowLeft />
+        <ArrowLeftIcon />
       </Button>
       <span className="truncate">{children}</span>
     </div>
@@ -206,27 +234,24 @@ function MeetingScene({
   meeting = mock.meeting,
   animate,
   extra,
-  mode,
   elsewhere,
+  crumb,
+  local,
 }: {
+  /** No Gateway: the meeting is kept on this Mac, with the person's own notes. */
+  local?: boolean;
   phase: MeetingPhase;
   meeting?: MeetingDetail;
   animate: boolean;
   extra?: Partial<MeetingScreenProps>;
-  /** "custom": the person's own transcription server. */
-  mode?: LiveState["recording"]["mode"];
   /** This Mac is recording another meeting meanwhile. */
   elsewhere?: boolean;
+  /** Optic's crumb leads the head instead of the title bar's Back: one of Ben's decisions. */
+  crumb?: boolean;
 }) {
   const base = useLive(animate);
-  // Their own server sends finished text only: no turn still being typed out.
-  const live: LiveState = mode
-    ? {
-        ...base,
-        recording: { ...base.recording, mode },
-        partial: mode === "custom" ? { me: "", them: "" } : base.partial,
-      }
-    : base;
+  // The model on this Mac sends finished text only: no turn still being typed out.
+  const live: LiveState = { ...base, partial: { me: "", them: "" } };
   const [jottings, setJottings] = useState(
     phase === "before"
       ? "Agenda\n- recap the pilot\n- pricing for 40 seats\n- security review: who owns it?"
@@ -258,17 +283,25 @@ function MeetingScene({
     <Frame
       current={null}
       recording={recording}
+      {...(local ? { team: false, account: null, folders: ready(PRIVATE_FOLDERS) } : {})}
       titleBar={
-        <Breadcrumb>{phase === "after" ? "Customer calls" : "Home"}</Breadcrumb>
+        crumb ? undefined : <Breadcrumb>{phase === "after" && !local ? "Customer calls" : "Home"}</Breadcrumb>
       }
     >
       <MeetingScreen
+        parent={
+          crumb ? (
+            <button type="button" className="o-crumb-link">
+              {phase === "after" ? "Customer calls" : "Home"}
+            </button>
+          ) : undefined
+        }
         meeting={shown}
         phase={phase}
         jottings={jottings}
         onJottingsChange={setJottings}
         live={phase === "during" ? live : null}
-        folders={mock.folders}
+        folders={local ? PRIVATE_FOLDERS : mock.folders}
         templates={mock.templates}
         orgName={mock.account.orgName}
         onRetitle={noop}
@@ -286,11 +319,31 @@ function MeetingScene({
         teamUrl="https://talk.every.app/meetings/5f0c2a9e-7b31-4d6a-9e58-2c41d0b7a913"
         onCopyTeamLink={() => true}
         onDelete={async () => {}}
+        {...(local ? { writtenNotes: false, sharing: false } : {})}
         {...extra}
       />
     </Frame>
   );
 }
+
+/** On this Mac every folder is the person's own. */
+const PRIVATE_FOLDERS = mock.folders.filter((folder) => folder.space === "private");
+
+/** A meeting kept on this Mac: nobody else's, and its notes are what the person typed. */
+const LOCAL_MEETING: MeetingDetail = {
+  ...mock.meeting,
+  visibility: "private",
+  ownerEmail: null,
+  folders: [],
+  shareLinks: [],
+  template: { id: "general", name: "General", chosen: false },
+  notes: {
+    markdown: "- pilot went well, inbound team uses it daily\n- SFDC sync: ask eng about the timeline\n- pricing for 40 seats, they want annual\n- security review: Dana owns it, due the 14th",
+    model: "manual",
+    generatedAt: mock.NOW.toISOString(),
+    editedAt: null,
+  },
+};
 
 /* Templates --------------------------------------------------------------- */
 
@@ -325,54 +378,205 @@ function TemplatesScene({
   );
 }
 
+/** A few of the catalog's models as Settings → Transcription → On this Mac shows them. */
+const LOCAL_MODELS: LocalModelView[] = [
+  {
+    id: "cohere-transcribe-2.0-nano",
+    name: "Cohere Transcribe 2 Nano",
+    description: "Fast, accurate dictation in 14 languages on any hardware",
+    license: "apache-2.0",
+    pageUrl:
+      "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf",
+    sizeBytes: 527_797_280,
+    languages: [
+      "en",
+      "fr",
+      "de",
+      "it",
+      "es",
+      "pt",
+      "el",
+      "nl",
+      "pl",
+      "zh",
+      "ja",
+      "ko",
+      "vi",
+      "ar",
+    ],
+    recommended: true,
+    picks: [],
+    grade: "A-",
+    hints: [],
+    status: { state: "absent" },
+  },
+  {
+    id: "parakeet-unified-en-0.6b",
+    name: "Parakeet Unified English 0.6B",
+    description: "Best all-around choice for English dictation",
+    license: "other",
+    pageUrl:
+      "https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf",
+    sizeBytes: 731_357_568,
+    languages: ["en"],
+    recommended: false,
+    picks: ["best", "fast"],
+    grade: "A-",
+    hints: ["English only"],
+    status: { state: "absent" },
+  },
+  {
+    id: "Qwen3-ASR-1.7B",
+    name: "Qwen3-ASR 1.7B",
+    description:
+      "Top accuracy across languages. Best on Apple Silicon or a GPU",
+    license: "apache-2.0",
+    pageUrl: "https://huggingface.co/handy-computer/Qwen3-ASR-1.7B-gguf",
+    sizeBytes: 2_185_030_624,
+    languages: Array.from({ length: 30 }, (_, i) => `l${i}`),
+    recommended: false,
+    picks: ["accurate"],
+    grade: "A",
+    hints: ["Slow on this Mac"],
+    status: { state: "absent" },
+  },
+  {
+    id: "whisper-large-v3-turbo",
+    name: "Whisper Large v3 Turbo",
+    description: "Accurate in many languages. Slow without a GPU",
+    license: "mit",
+    pageUrl:
+      "https://huggingface.co/handy-computer/whisper-large-v3-turbo-gguf",
+    sizeBytes: 886_381_728,
+    languages: Array.from({ length: 99 }, (_, i) => `l${i}`),
+    recommended: false,
+    picks: [],
+    grade: "B+",
+    hints: [],
+    status: { state: "absent" },
+  },
+  {
+    id: "Voxtral-Mini-4B-Realtime-2602",
+    name: "Voxtral Mini 4B Realtime",
+    description:
+      "Multilingual, very accurate in Italian and Spanish. Best on Apple Silicon or discrete GPUs",
+    license: "apache-2.0",
+    pageUrl:
+      "https://huggingface.co/handy-computer/Voxtral-Mini-4B-Realtime-2602-gguf",
+    sizeBytes: 4_731_791_648,
+    languages: Array.from({ length: 13 }, (_, i) => `l${i}`),
+    recommended: false,
+    picks: [],
+    grade: "B+",
+    hints: ["Too slow for meetings on this Mac"],
+    status: { state: "absent" },
+  },
+];
+
+type LocalStage = "none" | "downloading" | "ready";
+
 function SettingsScene({
-  ownServer = false,
-  filled = ownServer,
-  savedKey = false,
-  serverTest = { kind: "idle" },
+  local = "none",
+  dictation = "notSetUp",
+  gateway,
 }: {
-  ownServer?: boolean;
-  /** The address and model are saved. */
-  filled?: boolean;
-  savedKey?: boolean;
-  serverTest?: TranscriptionTest;
+  /** No Gateway is connected: the Gateway section stands in for the account. */
+  gateway?: boolean;
+  /** Dictation: not set up yet, set up and working, or set up and Accessibility turned off. */
+  dictation?: "notSetUp" | "on" | "broken";
+  /** The suggested speech model: not downloaded, downloading, or ready. */
+  local?: LocalStage;
 }) {
   const [theme, setTheme] = useState<ThemePreference>("system");
   const [launch, setLaunch] = useState(true);
   const [detect, setDetect] = useState(true);
-  const [own, setOwn] = useState(ownServer);
-  const [baseUrl, setBaseUrl] = useState(filled ? "http://localhost:50060/v1" : "");
-  const [model, setModel] = useState(filled ? "large-v3" : "");
-  const [keySaved, setKeySaved] = useState(savedKey);
-  const [test, setTest] = useState<TranscriptionTest>(serverTest);
-  const [baseUrlError, setBaseUrlError] = useState<string>();
+  const [chosenId, setChosenId] = useState(LOCAL_MODELS[0]!.id);
+  const [models, setModels] = useState<LocalModelView[]>(() =>
+    LOCAL_MODELS.map((m, i) =>
+      i !== 0 || local === "none"
+        ? m
+        : {
+            ...m,
+            status:
+              local === "ready"
+                ? { state: "ready" }
+                : {
+                    state: "downloading",
+                    receivedBytes: 211_118_912,
+                    totalBytes: m.sizeBytes,
+                    bytesPerSecond: 48e6,
+                  },
+          },
+    ),
+  );
+  const setStatus = (id: string, status: LocalModelView["status"]) =>
+    setModels((all) => all.map((m) => (m.id === id ? { ...m, status } : m)));
+  const [dictationOn, setDictationOn] = useState(dictation !== "notSetUp");
+  const [dictationKey, setDictationKey] = useState<DictationKeyChoice>("rightCommand");
+  const [floating, setFloating] = useState(true);
+  const [autoStop, setAutoStop] = useState(true);
+  const [shortcut, setShortcut] = useState(false);
   return (
     <SettingsScreen
+      dictation={{
+        setUp: dictation !== "notSetUp",
+        enabled: dictationOn,
+        keyChoice: dictationKey,
+        customKey: null,
+        keyLabel: dictationKey === "rightOption" ? "Right ⌥" : dictationKey === "fn" ? "Fn" : "Right ⌘",
+        ...(dictation === "broken" && dictationOn ? { problem: { message: "Accessibility is off, so Every App can't hear the key.", fix: "accessibility" as const } } : {}),
+        onSetUp: noop,
+        onEnabledChange: setDictationOn,
+        onKeyChange: (k) => setDictationKey(k),
+        onFix: noop,
+      }}
+      accessibility={dictation === "on" ? "granted" : "denied"}
+      onOpenAccessibility={noop}
+      floatingRecorder={floating}
+      onFloatingRecorderChange={setFloating}
+      autoStop={autoStop}
+      onAutoStopChange={setAutoStop}
+      recordShortcut={shortcut}
+      onRecordShortcutChange={setShortcut}
       transcription={{
-        enabled: own,
-        baseUrl,
-        model,
-        keySaved,
-        test,
-        baseUrlError,
-        onEnabledChange: setOwn,
-        // The app's rule, roughly: plain http only to this Mac or the local network.
-        onBaseUrlChange: (text) => {
-          const refused = /^http:\/\/(?!localhost|127\.|10\.|192\.168\.|[^/]*\.local)/.test(text);
-          setBaseUrlError(
-            refused
-              ? "Use an https address, or http for a server on this Mac or your local network."
-              : undefined,
-          );
-          if (!refused) setBaseUrl(text);
+        models,
+        chosenId,
+        engine:
+          local === "ready"
+            ? {
+                state: "ready",
+                modelId: LOCAL_MODELS[0]!.id,
+                backend: "Metal",
+              }
+            : { state: "off" },
+        onChoose: setChosenId,
+        onDownload: (id) => {
+          const total = models.find((m) => m.id === id)!.sizeBytes;
+          setStatus(id, {
+            state: "downloading",
+            receivedBytes: total * 0.4,
+            totalBytes: total,
+          });
         },
-        onModelChange: setModel,
-        onKeyChange: (key) => setKeySaved(!!key),
-        onTest: () => setTest({ kind: "ok", ms: 640 }),
+        onCancel: (id) => {
+          const m = models.find((x) => x.id === id)!;
+          setStatus(
+            id,
+            m.status.state === "downloading"
+              ? {
+                  state: "partial",
+                  receivedBytes: m.status.receivedBytes,
+                  totalBytes: m.status.totalBytes,
+                }
+              : { state: "absent" },
+          );
+        },
+        onDelete: (id) => setStatus(id, { state: "absent" }),
       }}
       account={ready(mock.account)}
       permissions={ready({ ...mock.permissionsMixed, systemAudio: "unknown" })}
-      calendar={ready({ state: "connected", email: "ben@every.to" })}
+      calendar={ready(gateway ? { state: "unavailable", reason: "this_mac" } : { state: "connected", email: "ben@every.to" })}
+      gateway={gateway ? { onConnect: noop } : undefined}
       launchAtLogin={launch}
       detectCalls={detect}
       theme={theme}
@@ -394,7 +598,9 @@ const SETUP_COMMANDS = {
   scribe: "everyapp install https://github.com/every-app/open-scribe",
 };
 
-function Onboarding(props: Partial<OnboardingScreenProps> & Pick<OnboardingScreenProps, "step">) {
+function Onboarding(
+  props: Partial<OnboardingScreenProps> & Pick<OnboardingScreenProps, "step">,
+) {
   const [address, setAddress] = useState(props.address ?? "");
   return (
     <OnboardingScreen
@@ -412,6 +618,31 @@ function Onboarding(props: Partial<OnboardingScreenProps> & Pick<OnboardingScree
       {...props}
     />
   );
+}
+
+const dictationBase: DictationSetupProps = {
+  accessibility: "denied",
+  mic: "granted",
+  keyChoice: "rightCommand",
+  keyLabel: "Right ⌘",
+  speechReady: true,
+  listening: false,
+  onOpenAccessibility: noop,
+  onAllowMic: noop,
+  onKeyChange: noop,
+  onStart: noop,
+  onDone: noop,
+  onSkip: noop,
+};
+
+const speechBase: SpeechModelProps = { model: LOCAL_MODELS[0]!, onCancelDownload: noop };
+
+/** First run's step 3: the speech model. */
+function SpeechScene({ downloading = false }: { downloading?: boolean }) {
+  const model: LocalModelView = downloading
+    ? { ...LOCAL_MODELS[0]!, status: { state: "downloading", receivedBytes: 190e6, totalBytes: LOCAL_MODELS[0]!.sizeBytes } }
+    : LOCAL_MODELS[0]!;
+  return <Onboarding step="speech" speech={{ ...speechBase, model, onContinue: noop }} />;
 }
 
 /* Search ------------------------------------------------------------------ */
@@ -513,7 +744,11 @@ function SelfTestScene({
     variant === "checking"
       ? {
           kind: "checking" as const,
-          progress: report(1, { ...mic, status: "silent", peak: 0.1 }, quietSystem),
+          progress: report(
+            1,
+            { ...mic, status: "silent", peak: 0.1 },
+            quietSystem,
+          ),
           levels: { mic: animate ? live.mic : 0.12, system: 0 },
         }
       : variant === "ok"
@@ -588,23 +823,17 @@ function Recording({
   animate,
   current,
   stopping,
-  ownServer,
   status,
   warning,
   children,
 }: SceneContext & {
   current: NavTarget | null;
   stopping?: boolean;
-  /** The recording is on the person's own transcription server. */
-  ownServer?: boolean;
   status?: string;
   warning?: string;
   children: ReactNode;
 }) {
-  const base = useLive(animate);
-  const live = ownServer
-    ? { ...base, recording: { ...base.recording, mode: "custom" as const } }
-    : base;
+  const live = useLive(animate);
   return (
     <Frame current={current} recording={{ ...live, stopping, status, warning }}>
       {children}
@@ -676,7 +905,8 @@ function RecorderScene({
     window.addEventListener("pointermove", follow.current);
   };
   const dragEnd = () => {
-    if (follow.current) window.removeEventListener("pointermove", follow.current);
+    if (follow.current)
+      window.removeEventListener("pointermove", follow.current);
     follow.current = undefined;
     const box = scene.current?.getBoundingClientRect();
     if (held && box) {
@@ -696,8 +926,8 @@ function RecorderScene({
       className="relative h-full min-h-[600px] w-full overflow-hidden bg-[#14171c]"
     >
       <div className="absolute inset-x-0 top-0 p-6 font-mono text-[13px] text-neutral-500">
-        A full-screen call or any app sits under the recorder. Drag the pill
-        to move it; a click opens the meeting
+        A full-screen call or any app sits under the recorder. Drag the pill to
+        move it; a click opens the meeting
         {opened > 0 && ` (clicked ${opened}×)`}.
       </div>
       <div
@@ -855,14 +1085,14 @@ export const scenes: Scene[] = [
           <SidebarSection label="Dictation">
             <ul className="flex flex-col gap-px">
               <SidebarItem
-                icon={Mic}
+                icon={MicrophoneIcon}
                 label="History"
                 target={{ to: "search" }}
                 current={null}
                 onNavigate={noop}
               />
               <SidebarItem
-                icon={BookA}
+                icon={BookIcon}
                 label="Dictionary"
                 target={{ to: "search" }}
                 current={null}
@@ -979,111 +1209,52 @@ export const scenes: Scene[] = [
     ),
   },
   {
-    id: "meeting-during-reconnecting",
-    group: "Meeting",
-    label: "During, transcription reconnecting",
-    render: (ctx) => (
-      <MeetingScene
-        phase="during"
-        {...ctx}
-        extra={{ transcription: "reconnecting", defaultTranscriptOpen: true }}
-      />
-    ),
-  },
-  {
-    id: "meeting-during-catching-up",
-    group: "Meeting",
-    label: "During, catching up",
-    render: (ctx) => (
-      <MeetingScene
-        phase="during"
-        {...ctx}
-        extra={{ transcription: "catching_up" }}
-      />
-    ),
-  },
-  {
     id: "meeting-stopping",
     group: "Meeting",
-    label: "Stopping after an outage",
+    label: "Stopping, writing down the last of it",
     render: (ctx) => (
       <MeetingScene
         phase="during"
         {...ctx}
-        extra={{
-          transcription: "catching_up",
-          stopping: true,
-          stoppingMs: 47_000,
-        }}
+        extra={{ stopping: true, stoppingMs: 47_000 }}
       />
     ),
   },
   {
-    id: "meeting-during-warning",
+    id: "meeting-speech-model-down",
     group: "Meeting",
-    label: "During, slow connection",
+    label: "During, the speech model isn't answering",
     render: (ctx) => (
       <MeetingScene
         phase="during"
         {...ctx}
-        extra={{
-          warning: "Connection is slow, some audio may be skipped.",
-          warningDetail: "Their side: 3 chunks waiting to upload",
-        }}
+        extra={{ transcription: "local_down" }}
       />
     ),
   },
   {
-    id: "meeting-own-server",
+    id: "meeting-speech-model-down-transcript",
     group: "Meeting",
-    label: "During, on your own transcription server",
+    label: "During, the speech model isn't answering + transcript",
     render: (ctx) => (
       <MeetingScene
         phase="during"
-        mode="custom"
         {...ctx}
-        extra={{ defaultTranscriptOpen: true }}
+        extra={{ transcription: "local_down", defaultTranscriptOpen: true }}
       />
     ),
   },
   {
-    id: "meeting-own-server-down",
+    id: "meeting-speech-model-dropped",
     group: "Meeting",
-    label: "During, your server isn't answering",
+    label: "During, the speech model fell over 5 minutes behind",
     render: (ctx) => (
       <MeetingScene
         phase="during"
-        mode="custom"
-        {...ctx}
-        extra={{ transcription: "own_server_down" }}
-      />
-    ),
-  },
-  {
-    id: "meeting-own-server-down-transcript",
-    group: "Meeting",
-    label: "During, your server isn't answering + transcript",
-    render: (ctx) => (
-      <MeetingScene
-        phase="during"
-        mode="custom"
-        {...ctx}
-        extra={{ transcription: "own_server_down", defaultTranscriptOpen: true }}
-      />
-    ),
-  },
-  {
-    id: "meeting-own-server-dropped",
-    group: "Meeting",
-    label: "During, your server was down for over 5 minutes",
-    render: (ctx) => (
-      <MeetingScene
-        phase="during"
-        mode="custom"
         {...ctx}
         extra={{
           warning:
-            "Your transcription server didn't answer for over 5 minutes, so the oldest audio from the wait was dropped.",
+            "The speech model on this Mac fell more than 5 minutes behind, so the oldest audio wasn't written down.",
         }}
       />
     ),
@@ -1138,6 +1309,12 @@ export const scenes: Scene[] = [
     group: "Meeting",
     label: "After: notes",
     render: (ctx) => <MeetingScene phase="after" {...ctx} />,
+  },
+  {
+    id: "meeting-after-crumb",
+    group: "Meeting",
+    label: "After: Optic's crumb instead of Back (a decision)",
+    render: (ctx) => <MeetingScene phase="after" crumb {...ctx} />,
   },
   {
     id: "meeting-after-recording-another",
@@ -1391,9 +1568,7 @@ export const scenes: Scene[] = [
     id: "templates-recording",
     group: "Templates",
     label: "Recording (bar on Templates)",
-    render: (ctx) => (
-      <TemplatesScene recording={ctx} />
-    ),
+    render: (ctx) => <TemplatesScene recording={ctx} />,
   },
   {
     id: "templates-builtin",
@@ -1430,6 +1605,180 @@ export const scenes: Scene[] = [
     ),
   },
 
+  // Google Calendar that can't be used: every way between the click and a connected calendar.
+  ...(
+    [
+      [
+        "calendar-not-set-up-member",
+        "Not set up (member)",
+        {
+          state: "unavailable",
+          reason: "not_configured",
+          help: { admin: false, orgName: "Every" },
+        },
+      ],
+      [
+        "calendar-not-set-up-admin",
+        "Not set up (admin)",
+        {
+          state: "unavailable",
+          reason: "not_configured",
+          help: {
+            admin: true,
+            orgName: "Every",
+            canOpenSetup: true,
+            detail: GATEWAY_SETUP,
+          },
+        },
+      ],
+      [
+        "calendar-not-set-up-older",
+        "Not set up (older Scribe, role unknown)",
+        { state: "unavailable" },
+      ],
+      [
+        "calendar-not-listed",
+        "Scribe doesn't list Google (member)",
+        {
+          state: "unavailable",
+          reason: "not_listed",
+          help: { admin: false, orgName: "Every" },
+        },
+      ],
+      [
+        "calendar-api-disabled-admin",
+        "Calendar API off (admin)",
+        {
+          state: "unavailable",
+          reason: "api_disabled",
+          help: { admin: true, orgName: "Every", detail: GOOGLE_API_OFF },
+        },
+      ],
+      [
+        "calendar-waiting",
+        "Connecting in the browser",
+        { state: "disconnected", reconnect: false, attempt: "waiting" },
+      ],
+      [
+        "calendar-unfinished-member",
+        "Back without a connection (member)",
+        {
+          state: "disconnected",
+          reconnect: false,
+          attempt: "unfinished",
+          help: { admin: false, orgName: "Every" },
+        },
+      ],
+      [
+        "calendar-unfinished-admin",
+        "Back without a connection (admin)",
+        {
+          state: "disconnected",
+          reconnect: false,
+          attempt: "unfinished",
+          help: { admin: true, orgName: "Every" },
+        },
+      ],
+      [
+        "calendar-reconnect",
+        "Connection stopped working",
+        { state: "disconnected", reconnect: true },
+      ],
+      [
+        "calendar-scope",
+        "Calendar access not granted",
+        { state: "disconnected", reconnect: true, scope: true },
+      ],
+      [
+        "calendar-unreachable",
+        "Google not answering",
+        {
+          state: "error",
+          message: "Couldn't read your Google Calendar just now.",
+        },
+      ],
+    ] satisfies [string, string, ComingUp][]
+  ).map(
+    ([id, label, comingUp]): Scene => ({
+      id,
+      group: "Calendar",
+      label,
+      render: () => (
+        <Frame current={{ to: "home" }}>
+          {home({ comingUp: ready(comingUp), onOpenCalendarSetup: noop })}
+        </Frame>
+      ),
+    }),
+  ),
+  ...(
+    [
+      [
+        "settings-calendar-not-set-up-member",
+        "Settings: not set up (member)",
+        {
+          state: "unavailable",
+          reason: "not_configured",
+          help: { admin: false, orgName: "Every" },
+        },
+      ],
+      [
+        "settings-calendar-not-set-up-admin",
+        "Settings: not set up (admin)",
+        {
+          state: "unavailable",
+          reason: "not_configured",
+          help: {
+            admin: true,
+            orgName: "Every",
+            canOpenSetup: true,
+            detail: GATEWAY_SETUP,
+          },
+        },
+      ],
+      [
+        "settings-calendar-connect",
+        "Settings: not connected",
+        { state: "disconnected", reconnect: false },
+      ],
+      [
+        "settings-calendar-waiting",
+        "Settings: connecting in the browser",
+        { state: "disconnected", reconnect: false, attempt: "waiting" },
+      ],
+      [
+        "settings-calendar-unfinished",
+        "Settings: back without a connection (member)",
+        {
+          state: "disconnected",
+          reconnect: false,
+          attempt: "unfinished",
+          help: { admin: false, orgName: "Every" },
+        },
+      ],
+    ] satisfies [string, string, CalendarConnection][]
+  ).map(
+    ([id, label, calendar]): Scene => ({
+      id,
+      group: "Calendar",
+      label,
+      render: () => (
+        <Frame current={{ to: "settings" }}>
+          <SettingsScreen
+            account={ready(mock.account)}
+            permissions={ready(mock.permissionsMixed)}
+            calendar={ready(calendar)}
+            launchAtLogin={false}
+            detectCalls={true}
+            theme="system"
+            onSignOut={noop}
+            onConnectCalendar={noop}
+            onOpenCalendarSetup={noop}
+          />
+        </Frame>
+      ),
+    }),
+  ),
+
   {
     id: "settings",
     group: "Settings",
@@ -1441,106 +1790,89 @@ export const scenes: Scene[] = [
     ),
   },
   {
-    id: "settings-own-server-empty",
+    id: "settings-dictation-on",
     group: "Settings",
-    label: "Own transcription server: on, not filled in",
+    label: "Dictation set up and working",
     render: () => (
       <Frame current={{ to: "settings" }}>
-        <SettingsScene ownServer filled={false} />
+        <SettingsScene dictation="on" local="ready" />
       </Frame>
     ),
   },
   {
-    id: "settings-own-server-filled",
+    id: "settings-dictation-broken",
     group: "Settings",
-    label: "Own transcription server: filled in",
+    label: "Dictation on, Accessibility turned off later",
     render: () => (
       <Frame current={{ to: "settings" }}>
-        <SettingsScene ownServer />
+        <SettingsScene dictation="broken" local="ready" />
       </Frame>
     ),
   },
   {
-    id: "settings-own-server-key",
+    id: "settings-local-none",
     group: "Settings",
-    label: "Own transcription server: API key saved",
+    label: "Speech model: nothing downloaded yet",
     render: () => (
       <Frame current={{ to: "settings" }}>
-        <SettingsScene ownServer savedKey serverTest={{ kind: "ok", ms: 640 }} />
+        <SettingsScene />
       </Frame>
     ),
   },
   {
-    id: "home-recording-own-server-down",
+    id: "settings-local-downloading",
+    group: "Settings",
+    label: "Speech model: downloading the suggested one",
+    render: () => (
+      <Frame current={{ to: "settings" }}>
+        <SettingsScene local="downloading" />
+      </Frame>
+    ),
+  },
+  {
+    id: "settings-local-ready",
+    group: "Settings",
+    label: "Speech model: ready",
+    render: () => (
+      <Frame current={{ to: "settings" }}>
+        <SettingsScene local="ready" />
+      </Frame>
+    ),
+  },
+  {
+    id: "home-recording-speech-model-down",
     group: "Home",
-    label: "Recording, your server isn't answering (bar on Home)",
+    label: "Recording, the speech model isn't answering (bar on Home)",
     render: (ctx) => (
       <Recording
         {...ctx}
         current={{ to: "home" }}
-        ownServer
-        status="Your transcription server isn't answering. Audio is kept for up to 5 minutes."
+        status="The speech model on this Mac isn't answering. Audio is kept for up to 5 minutes."
       >
         {home()}
       </Recording>
     ),
   },
   {
-    id: "home-recording-own-server-dropped",
+    id: "home-recording-speech-model-dropped",
     group: "Home",
-    label: "Recording, your server was down for over 5 minutes (bar on Home)",
+    label: "Recording, the speech model fell over 5 minutes behind (bar on Home)",
     render: (ctx) => (
       <Recording
         {...ctx}
         current={{ to: "home" }}
-        ownServer
-        warning="Your transcription server didn't answer for over 5 minutes, so the oldest audio from the wait was dropped."
+        warning="The speech model on this Mac fell more than 5 minutes behind, so the oldest audio wasn't written down."
       >
         {home()}
       </Recording>
     ),
   },
   {
-    id: "home-own-server-refused",
+    id: "home-speech-model-refused",
     group: "Home",
-    label: "A recording refused: your server isn't answering",
+    label: "A recording refused: the speech model didn't answer",
     render: () => (
-      <StartRefused text="Your transcription server at localhost:50060 isn't answering. Start it, or turn off your own server in Settings → Transcription." />
-    ),
-  },
-  {
-    id: "home-own-server-incomplete",
-    group: "Home",
-    label: "A recording refused: your server isn't set up",
-    render: () => (
-      <StartRefused text="Your own transcription server is on, but isn't set up. Add your transcription server's address in Settings → Transcription." />
-    ),
-  },
-  {
-    id: "settings-own-server",
-    group: "Settings",
-    label: "Own transcription server: tested",
-    render: () => (
-      <Frame current={{ to: "settings" }}>
-        <SettingsScene ownServer serverTest={{ kind: "ok", ms: 640 }} />
-      </Frame>
-    ),
-  },
-  {
-    id: "settings-own-server-down",
-    group: "Settings",
-    label: "Own transcription server: not answering",
-    render: () => (
-      <Frame current={{ to: "settings" }}>
-        <SettingsScene
-          ownServer
-          serverTest={{
-            kind: "error",
-            message:
-              "Your transcription server at localhost:50060 isn't answering.",
-          }}
-        />
-      </Frame>
+      <StartRefused text="The speech model on this Mac didn't answer. Try again, or choose another model in Settings → Speech to text." />
     ),
   },
   {
@@ -1567,7 +1899,8 @@ export const scenes: Scene[] = [
             notifications: "unknown",
           })}
           permissionHints={{
-            notifications: "Allow notifications for Every App in System Settings.",
+            notifications:
+              "Allow notifications for Every App in System Settings.",
           }}
           onOpenSystemSettings={noop}
           calendar={ready({ state: "connected", email: "ben@every.to" })}
@@ -1629,7 +1962,9 @@ export const scenes: Scene[] = [
       <Frame current={{ to: "settings" }}>
         <SettingsScreen
           account={ready(mock.account)}
-          permissions={failed("The audio helper isn't running. Restart Every App.")}
+          permissions={failed(
+            "The audio helper isn't running. Restart Every App.",
+          )}
           calendar={ready({ state: "disconnected", reconnect: true })}
           launchAtLogin={false}
           detectCalls={true}
@@ -1639,6 +1974,94 @@ export const scenes: Scene[] = [
         />
       </Frame>
     ),
+  },
+
+  // No Gateway connected: everything is on this Mac.
+  {
+    id: "this-mac-first-run",
+    group: "This Mac",
+    label: "First run: step 1 of 3",
+    render: () => <Onboarding step="permissions" optionalGateway permissions={mock.permissionsFresh} />,
+  },
+  {
+    id: "this-mac-home",
+    group: "This Mac",
+    label: "Home",
+    render: () => (
+      <Frame current={{ to: "home" }} team={false} account={null} folders={ready(PRIVATE_FOLDERS)}>
+        {home({
+          comingUp: ready({ state: "unavailable", reason: "this_mac" }),
+          recent: ready(mock.recent.map((m) => ({ ...m, visibility: "private" as const, mine: true, status: "done" as const }))),
+          onConnectGateway: noop,
+        })}
+      </Frame>
+    ),
+  },
+  {
+    id: "this-mac-home-empty",
+    group: "This Mac",
+    label: "Home, nothing recorded yet",
+    render: () => (
+      <Frame current={{ to: "home" }} team={false} account={null} folders={ready([])}>
+        {home({ comingUp: ready({ state: "unavailable", reason: "this_mac" }), recent: ready([]), onConnectGateway: noop })}
+      </Frame>
+    ),
+  },
+  {
+    id: "this-mac-meeting-during",
+    group: "This Mac",
+    label: "Meeting: recording",
+    render: (ctx) => <MeetingScene phase="during" local {...ctx} />,
+  },
+  {
+    id: "this-mac-meeting-notes",
+    group: "This Mac",
+    label: "Meeting: the person's own notes",
+    render: (ctx) => <MeetingScene phase="after" local meeting={LOCAL_MEETING} {...ctx} />,
+  },
+  {
+    id: "this-mac-meeting-no-notes",
+    group: "This Mac",
+    label: "Meeting: nothing was written",
+    render: (ctx) => <MeetingScene phase="after" local meeting={{ ...LOCAL_MEETING, notes: null, jottings: null }} {...ctx} />,
+  },
+  {
+    id: "this-mac-meeting-write",
+    group: "This Mac",
+    label: "Meeting: writing notes afterwards",
+    render: (ctx) => (
+      <MeetingScene phase="after" local meeting={{ ...LOCAL_MEETING, notes: null, jottings: null }} extra={{ defaultEditing: true }} {...ctx} />
+    ),
+  },
+  {
+    id: "this-mac-settings",
+    group: "This Mac",
+    label: "Settings: no Gateway",
+    render: () => (
+      <Frame current={{ to: "settings" }} team={false} account={null} folders={ready(PRIVATE_FOLDERS)}>
+        <SettingsScene gateway local="ready" />
+      </Frame>
+    ),
+  },
+  {
+    id: "this-mac-connect",
+    group: "This Mac",
+    label: "Connect a Gateway (optional)",
+    render: () => <Onboarding step="gateway" optionalGateway onNotNow={noop} />,
+  },
+  {
+    id: "this-mac-connect-expired",
+    group: "This Mac",
+    label: "Sign in to your Gateway again (it expired before this launch)",
+    render: () => (
+      <Onboarding step="gateway" optionalGateway signInAgain onNotNow={noop} address="apps.acme.com" error="Your sign-in expired. Sign in again." />
+    ),
+  },
+  {
+    id: "this-mac-connect-add-app",
+    group: "This Mac",
+    label: "Connect a Gateway: add Scribe",
+    render: () => <Onboarding step="add-app" optionalGateway onNotNow={noop} gatewayHost="apps.acme.com" />,
   },
 
   {
@@ -1651,7 +2074,14 @@ export const scenes: Scene[] = [
     id: "onboarding-setup",
     group: "Onboarding",
     label: "No Gateway yet? (opened)",
-    render: () => <Onboarding step="gateway" address="apps.acme.com" defaultShowSetup copiedCommand="gateway" />,
+    render: () => (
+      <Onboarding
+        step="gateway"
+        address="apps.acme.com"
+        defaultShowSetup
+        copiedCommand="gateway"
+      />
+    ),
   },
   {
     id: "onboarding-gateway-error",
@@ -1669,19 +2099,34 @@ export const scenes: Scene[] = [
     id: "onboarding-waiting",
     group: "Onboarding",
     label: "Waiting for browser",
-    render: () => <Onboarding step="gateway" address="apps.acme.com" connecting="browser" onCancelConnect={noop} />,
+    render: () => (
+      <Onboarding
+        step="gateway"
+        address="apps.acme.com"
+        connecting="browser"
+        onCancelConnect={noop}
+      />
+    ),
   },
   {
     id: "onboarding-token",
     group: "Onboarding",
     label: "Paste a token",
-    render: () => <Onboarding step="gateway" address="http://talk.localhost:8787" defaultShowToken />,
+    render: () => (
+      <Onboarding
+        step="gateway"
+        address="http://talk.localhost:8787"
+        defaultShowToken
+      />
+    ),
   },
   {
     id: "onboarding-permissions-fresh",
     group: "Onboarding",
     label: "Permissions, fresh",
-    render: () => <Onboarding step="permissions" permissions={mock.permissionsFresh} />,
+    render: () => (
+      <Onboarding step="permissions" permissions={mock.permissionsFresh} />
+    ),
   },
   {
     id: "onboarding-permissions",
@@ -1690,7 +2135,11 @@ export const scenes: Scene[] = [
     render: () => (
       <Onboarding
         step="permissions"
-        permissions={{ mic: "granted", systemAudio: "unknown", notifications: "undetermined" }}
+        permissions={{
+          mic: "granted",
+          systemAudio: "unknown",
+          notifications: "undetermined",
+        }}
         systemAudioAsked
       />
     ),
@@ -1699,13 +2148,144 @@ export const scenes: Scene[] = [
     id: "onboarding-permissions-blocked",
     group: "Onboarding",
     label: "Permissions, blocked",
-    render: () => <Onboarding step="permissions" permissions={mock.permissionsMixed} />,
+    render: () => (
+      <Onboarding step="permissions" permissions={mock.permissionsMixed} />
+    ),
   },
   {
     id: "onboarding-add-app",
     group: "Onboarding",
     label: "Add Scribe",
     render: () => <Onboarding step="add-app" gatewayHost="apps.acme.com" />,
+  },
+  {
+    id: "onboarding-speech",
+    group: "Onboarding",
+    label: "Speech to text (On this Mac preselected)",
+    render: () => <SpeechScene />,
+  },
+  {
+    id: "onboarding-speech-downloading",
+    group: "Onboarding",
+    label: "Speech to text, model downloading",
+    render: () => <SpeechScene downloading />,
+  },
+  {
+    id: "onboarding-dictation",
+    group: "Onboarding",
+    label: "Dictation: allow Accessibility",
+    render: () => <Onboarding step="dictation" dictation={{ ...dictationBase }} />,
+  },
+  {
+    id: "onboarding-dictation-try-waiting",
+    group: "Onboarding",
+    label: "Dictation: try it, model still downloading",
+    render: () => (
+      <Onboarding
+        step="dictation"
+        dictation={{ ...dictationBase, accessibility: "granted", listening: true, speechReady: false, speechWaiting: "Downloading Cohere Transcribe 2 Nano… 45%. Try it when it's done." }}
+      />
+    ),
+  },
+  {
+    id: "onboarding-dictation-try",
+    group: "Onboarding",
+    label: "Dictation: try it",
+    render: () => <Onboarding step="dictation" dictation={{ ...dictationBase, accessibility: "granted", listening: true, speechReady: true, session: { phase: "recording" } }} />,
+  },
+  {
+    id: "dictation-broken",
+    group: "Dictation",
+    label: "Dictation page: set up, but the last one failed",
+    render: () => (
+      <Frame current={{ to: "settings" }}>
+        <DictationScreen
+          entries={[]}
+          keep
+          enabled
+          keyLabel="Right ⌘"
+          problem={{ message: "The speech model on this Mac couldn't write that down. Try again.", fix: "speech" }}
+        />
+      </Frame>
+    ),
+  },
+  {
+    id: "dictation-bar-listening",
+    group: "Dictation",
+    label: "Window bar: listening (opaque along bottom of canvas)",
+    render: () => (
+      <Frame
+        current={{ to: "home" }}
+        bottomBar={
+          <div className="absolute inset-x-0 bottom-0 z-30">
+            <DictationCapsule
+              variant="bar"
+              keyLabel="Right ⌘"
+              level={0.5}
+              now={mock.NOW}
+              session={{ phase: "recording", startedAt: mock.NOW.toISOString(), hold: false }}
+              onCancel={noop}
+            />
+          </div>
+        }
+      >
+        {home()}
+      </Frame>
+    ),
+  },
+  {
+    id: "home-dictation-card",
+    group: "Home",
+    label: "With one-time dictation card",
+    render: () => (
+      <Frame current={{ to: "home" }}>
+        {home({ notice: <DictationCard keyLabel="Right ⌘" onSetUp={noop} onDismiss={noop} /> })}
+      </Frame>
+    ),
+  },
+  {
+    id: "dictation-capsule-listening",
+    group: "Dictation",
+    label: "Capsule: listening (a waveform, nothing else)",
+    render: () => <ListeningCapsule />,
+  },
+  {
+    id: "dictation-capsule-error",
+    group: "Dictation",
+    label: "Capsule: an error",
+    render: () => (
+      <div className="flex min-h-screen items-end justify-center bg-neutral-500 p-6">
+        <div style={{ width: 480 }}>
+          <DictationCapsule
+            keyLabel="Right ⌘"
+            level={0}
+            session={{ phase: "error", message: "The speech model on this Mac couldn't write that down. Try again.", canRetry: true }}
+            onRetry={() => {}}
+            onDismiss={() => {}}
+          />
+        </div>
+      </div>
+    ),
+  },
+  {
+    id: "dictation-setup",
+    group: "Dictation",
+    label: "Set up dictation (from Settings): step 1",
+    render: () => (
+      <Frame current={{ to: "settings" }}>
+        <DictationSetupScreen {...dictationBase} speech={speechBase} />
+      </Frame>
+    ),
+  },
+  {
+    id: "dictation-setup-speech",
+    group: "Dictation",
+    label: "Set up dictation (from Settings): speech to text",
+    render: () => (
+      <Frame current={{ to: "settings" }}>
+        <DictationSetupScreen {...dictationBase} accessibility="granted" speech={speechBase} />
+      </Frame>
+    ),
   },
   {
     id: "welcome-splash",
@@ -1759,15 +2339,15 @@ export const scenes: Scene[] = [
     ),
   },
   {
-    id: "recorder-own-server-down",
+    id: "recorder-speech-model-down",
     group: "Floating recorder",
-    label: "Hovered: your transcription server isn't answering",
+    label: "Hovered: the speech model isn't answering",
     render: (ctx) => (
       <RecorderScene
         expanded
         animate={ctx.animate}
         pending={[]}
-        notice="Your transcription server isn't answering. Your audio is kept."
+        notice="The speech model on this Mac isn't answering. Audio is kept for up to 5 minutes."
       />
     ),
   },
@@ -1794,3 +2374,21 @@ export const scenes: Scene[] = [
     ),
   },
 ];
+
+/** The capsule while you talk, with a made-up voice moving the waveform. */
+function ListeningCapsule() {
+  const [level, setLevel] = useState(0.5);
+  useEffect(() => {
+    let t = 0;
+    const timer = setInterval(() => {
+      t++;
+      setLevel(0.25 + 0.6 * Math.abs(Math.sin(t / 3) * Math.sin(t / 7 + 1)));
+    }, 60);
+    return () => clearInterval(timer);
+  }, []);
+  return (
+    <div className="flex min-h-screen items-end justify-center gap-6 bg-neutral-500 p-6">
+      <DictationCapsule keyLabel="Right ⌘" level={level} session={{ phase: "recording", startedAt: new Date().toISOString(), hold: false }} />
+    </div>
+  );
+}

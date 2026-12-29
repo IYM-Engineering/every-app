@@ -34,15 +34,18 @@ answer with the exact command, flag or field it gives, naming the page.
   command that produced it, or by `--from-env`. Never ask for one, print
   one, repeat one, invent one, or put one on a command line.
 - **Ask first** before any flag that deletes or takes over (`--purge`,
-  `--force-dns`, `--allow-delete-*`, `--yes`, `--enable-email-routing`,
+  `--allow-delete-*`, `--yes`, `--enable-email-routing`,
   `--replace-mx`, `--no-access`), before `db restore`, and never run
   `teardown` on a person's account.
 - **Only a person can** approve the Cloudflare login, open the owner link,
   pick the account or a workers.dev name, pay, buy a domain, or confirm at a
   terminal. Stop, tell them in one or two lines what to do, and resume with
   `data.rerun` when they say it's done.
-- **Deploy with `everyapp deploy`,** never `cf deploy` or `wrangler deploy`,
-  and never change a Worker in the dashboard.
+- **Install published apps** with `everyapp install <repository-url>` outside
+  the checkout. For `NO_RELEASE`, ask the maintainer to publish a release.
+- **Deploy trusted source** with `everyapp deploy`. Only pass
+  `--trusted-project` with approval to run that project's code locally.
+  Never use `cf deploy` or `wrangler deploy`, or change a Worker in the dashboard.
 - **The Gateway signs people in.** An app never builds its own login and
   never reads who the user is from a header, cookie or parameter a client
   sent. Building or changing an app: read the build-every-app skill.

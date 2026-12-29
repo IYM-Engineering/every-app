@@ -2,7 +2,7 @@
  * `everyapp deploy` and `delete --purge` of an app on Postgres, end to end
  * in the fake Cloudflare account (test/fakeCloudflare.ts): its Hyperdrive
  * config created (caching off unless the manifest says otherwise), adopted
- * or repointed from the app's secrets file, bound to its Workers with
+ * or sent its origin from the app's secrets file, bound to its Workers with
  * DATABASE_PROVIDER, placement and CPU limits, its migrations run by a stub
  * drizzle-kit (or Prisma CLI, migrations.engine "prisma") before the
  * upload, and the config deleted with the app.
@@ -229,7 +229,6 @@ describe("deploy of an app on Postgres through Hyperdrive", () => {
     const { id } = account.hyperdriveConfig(CONFIG)!;
     await deploy();
     expect(hyperdriveCalls("create")).toHaveLength(1);
-    expect(hyperdriveCalls("update")).toHaveLength(0);
 
     writeSecrets(
       `POSTGRES_DATABASE_URL=postgres://openseo:${PASSWORD}2@db2.example.net:5432/openseo\n`,
@@ -240,13 +239,32 @@ describe("deploy of an app on Postgres through Hyperdrive", () => {
       origin: { host: "db2.example.net", port: 5432 },
       password: `${PASSWORD}2`,
     });
-    expect(hyperdriveCalls("update")[0]!.args).toEqual([
+    expect(hyperdriveCalls("edit").at(-1)!.args).toEqual([
       "hyperdrive",
-      "update",
+      "edit",
       id,
       "--body",
       "@/fake-cf-files/hyperdrive.json",
     ]);
+  });
+
+  it("sends a changed password on a redeploy, without saying it moved or repeating it", async () => {
+    await deploy();
+    const { id } = account.hyperdriveConfig(CONFIG)!;
+    const ROTATED = "r0tated-pa55";
+    writeSecrets(`POSTGRES_DATABASE_URL=postgres://openseo:${ROTATED}@db.example.net:6432/openseo\n`);
+    events = [];
+    await deploy();
+
+    expect(account.hyperdriveConfig(CONFIG)).toMatchObject({ id, password: ROTATED });
+    expect(hyperdriveCalls("edit")).toHaveLength(1);
+    for (const call of account.cf.calls) {
+      expect(call.args.join(" ")).not.toContain(ROTATED);
+    }
+    expect(JSON.stringify(events)).not.toContain(ROTATED);
+    expect(events).not.toContainEqual(
+      expect.objectContaining({ message: expect.stringMatching(/^Pointed/) }),
+    );
   });
 
   it("adopts a config of its name that connects to the database in the secrets file", async () => {
@@ -275,6 +293,24 @@ describe("deploy of an app on Postgres through Hyperdrive", () => {
     expect(events).toContainEqual(
       expect.objectContaining({ message: expect.stringMatching(/^Adopted Hyperdrive config/) }),
     );
+  });
+
+  it("doesn't adopt a config of its name that refuses the origin", async () => {
+    account.hyperdrive.set("theirs", {
+      name: CONFIG,
+      origin: { scheme: "postgres", host: "db.example.net", port: 6432, database: "openseo", user: "openseo" },
+      password: "theirs",
+    });
+    account.cf.override(["hyperdrive", "edit"], {
+      exitCode: 1,
+      stderr: "Failed to connect to the provided database [code: 2009]",
+    });
+
+    await expect(deploy()).rejects.toThrow();
+    await expect(readOwnedResources(registry(), "every-acme-seo")).resolves.not.toContainEqual(
+      expect.objectContaining({ kind: "hyperdrive" }),
+    );
+    expect(account.hyperdriveConfig(CONFIG)!.password).toBe("theirs");
   });
 
   it("refuses a config of its name that connects elsewhere, before anything is uploaded", async () => {
@@ -401,7 +437,7 @@ describe("deploy of an app on Postgres through Hyperdrive", () => {
 
     writeSecrets(`POSTGRES_DATABASE_URL=postgres://openseo:${PASSWORD}@db2.example.net:5432/openseo\n`);
     await deploy();
-    expect(JSON.parse(hyperdriveCalls("update")[0]!.files["hyperdrive.json"]!)).toEqual({
+    expect(JSON.parse(hyperdriveCalls("edit")[0]!.files["hyperdrive.json"]!)).toEqual({
       origin: expect.objectContaining({ host: "db2.example.net" }),
       caching: { disabled: true },
     });
@@ -418,7 +454,8 @@ describe("deploy of an app on Postgres through Hyperdrive", () => {
     events = [];
     await deploy();
     expect(account.hyperdriveConfig(CONFIG)!.caching).toEqual({ disabled: true });
-    expect(JSON.parse(hyperdriveCalls("update")[0]!.files["hyperdrive.json"]!)).toEqual({
+    expect(JSON.parse(hyperdriveCalls("edit")[0]!.files["hyperdrive.json"]!)).toEqual({
+      origin: expect.objectContaining({ host: "db.example.net" }),
       caching: { disabled: true },
     });
     expect(events).toContainEqual(
@@ -434,12 +471,15 @@ describe("deploy of an app on Postgres through Hyperdrive", () => {
     };
     await deploy(cached);
     expect(account.hyperdriveConfig(CONFIG)!.caching).toEqual({ disabled: false });
-    expect(JSON.parse(hyperdriveCalls("update")[1]!.files["hyperdrive.json"]!)).toEqual({
+    expect(JSON.parse(hyperdriveCalls("edit")[1]!.files["hyperdrive.json"]!)).toEqual({
+      origin: expect.objectContaining({ host: "db.example.net" }),
       caching: { disabled: false },
     });
-    // In step: nothing more to change.
+    // In step: only the origin is sent.
     await deploy(cached);
-    expect(hyperdriveCalls("update")).toHaveLength(2);
+    expect(JSON.parse(hyperdriveCalls("edit")[2]!.files["hyperdrive.json"]!)).toEqual({
+      origin: expect.objectContaining({ host: "db.example.net" }),
+    });
   });
 
   it("creates a config for caching \"default\" without a caching setting, as Cloudflare's own", async () => {
@@ -449,7 +489,7 @@ describe("deploy of an app on Postgres through Hyperdrive", () => {
     });
     const body = JSON.parse(hyperdriveCalls("create")[0]!.files["hyperdrive.json"]!);
     expect(body).not.toHaveProperty("caching");
-    expect(hyperdriveCalls("update")).toHaveLength(0);
+    expect(hyperdriveCalls("edit")).toHaveLength(0);
   });
 
   it("turns caching off on a config it adopts", async () => {
@@ -460,6 +500,55 @@ describe("deploy of an app on Postgres through Hyperdrive", () => {
     });
     await deploy();
     expect(account.hyperdriveConfig(CONFIG)).toMatchObject({ id: "adopted", caching: { disabled: true } });
+  });
+
+  it("sets the origin connection limit, and edits it only when it changed", async () => {
+    const limited = (originConnectionLimit: number): EveryAppCliManifest => ({
+      ...SEO,
+      resources: { kv: ["KV"], hyperdrive: [{ name: "HYPERDRIVE", originConnectionLimit }] },
+    });
+    await deploy(limited(20));
+    expect(JSON.parse(hyperdriveCalls("create")[0]!.files["hyperdrive.json"]!)).toMatchObject({
+      origin_connection_limit: 20,
+    });
+
+    // Every deploy sends the origin (Cloudflare never returns the password);
+    // the limit goes only when it changed.
+    const origin = expect.objectContaining({ host: "db.example.net" });
+    await deploy(limited(20));
+    events = [];
+    await deploy(limited(10));
+    expect(hyperdriveCalls("edit").map((call) => JSON.parse(call.files["hyperdrive.json"]!))).toEqual([
+      { origin, caching: { disabled: true } },
+      { origin, caching: { disabled: true }, origin_connection_limit: 10 },
+    ]);
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        message: expect.stringMatching(/^Set the origin connection limit of Hyperdrive config .* to 10/),
+      }),
+    );
+
+    await deploy();
+    expect(JSON.parse(hyperdriveCalls("edit")[2]!.files["hyperdrive.json"]!)).toEqual({
+      origin,
+      caching: { disabled: true },
+    });
+    expect(account.hyperdriveConfig(CONFIG)!.origin_connection_limit).toBe(10);
+  });
+
+  it("sets the origin connection limit on a config it recreates", async () => {
+    const limited: EveryAppCliManifest = {
+      ...SEO,
+      resources: { kv: ["KV"], hyperdrive: [{ name: "HYPERDRIVE", originConnectionLimit: 20 }] },
+    };
+    await deploy(limited);
+    const { id } = account.hyperdriveConfig(CONFIG)!;
+    account.hyperdrive.delete(id);
+
+    await deploy(limited);
+    expect(hyperdriveCalls("create")).toHaveLength(2);
+    expect(account.hyperdriveConfig(CONFIG)).toMatchObject({ origin_connection_limit: 20 });
+    expect(account.hyperdriveConfig(CONFIG)!.id).not.toBe(id);
   });
 
   describe('on the "prisma" engine', () => {

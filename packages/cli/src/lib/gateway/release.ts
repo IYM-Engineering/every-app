@@ -5,6 +5,7 @@
  * its SHA-256 before using it. The same tarball format carries app
  * releases (lib/app/release.ts), which `everyapp install <url>` downloads.
  */
+import { BUILD_OUTPUT_PARENT, buildOutputVersionsIn, upgradeBuildOutput } from "@/lib/app/buildOutput";
 import { privateTempDir } from "@/lib/cf/privateDir";
 import { EveryAppError } from "@/lib/errors";
 import { isNotFoundError } from "@/lib/file-operations";
@@ -13,6 +14,7 @@ import { createHash } from "node:crypto";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
+import { BUILD_OUTPUT_VERSIONS, isBuildOutputVersion } from "@every-app/perimeter/install";
 
 export const RELEASE_TARBALL = "every-app-gateway-release.tar.gz";
 /**
@@ -26,7 +28,6 @@ export const GATEWAY_RELEASE_REPO = "https://github.com/every-app/every-app";
 export function gatewayReleaseTag(cliVersion: string): string {
   return `gateway-v${cliVersion.replace(/^v/, "")}`;
 }
-const SUPPORTED_BUILD_OUTPUT = "v0";
 /** What a release deploys: the Gateway, or an app (lib/app/release.ts). */
 type ReleaseKind = "gateway" | "app";
 
@@ -294,18 +295,22 @@ function isBundlePath(value: unknown): boolean {
 }
 
 /**
- * Refuse a release whose Worker lists a module (or main module) by a path
- * that could leave its bundle directory: cf reads every listed module from
- * disk when it uploads, so `../../.ssh/id_ed25519` would go up with the
- * Worker's code.
+ * Check every Worker before packing or accepting a release, including on a dry run.
+ * cf reads modules from disk and can also read a local schema or override
+ * upload metadata (including bindings) through the Worker's unsafe field.
  */
-async function refuseModulesOutsideBundles(dir: string, tarball: string, kindName: string): Promise<void> {
-  const workers = path.join(dir, ".cloudflare", "output", "v0", "workers");
+export async function checkReleaseWorkers(dir: string, tarball: string, kind: ReleaseKind): Promise<void> {
+  for (const version of await buildOutputVersionsIn(dir)) {
+    await checkWorkerConfigs(path.join(dir, BUILD_OUTPUT_PARENT, version, "workers"), tarball, RELEASE_NAMES[kind].a);
+  }
+}
+
+async function checkWorkerConfigs(workers: string, tarball: string, kindName: string): Promise<void> {
   let names: string[];
   try {
     names = await fsp.readdir(workers);
   } catch (error) {
-    if (isNotFoundError(error)) return;
+    if (isNotFoundError(error) || (error as NodeJS.ErrnoException).code === "ENOTDIR") return;
     throw error;
   }
   for (const name of names) {
@@ -317,6 +322,12 @@ async function refuseModulesOutsideBundles(dir: string, tarball: string, kindNam
     } catch (error) {
       if (isNotFoundError(error)) continue;
       throw error;
+    }
+    if (config !== null && typeof config === "object" && Object.hasOwn(config, "unsafe")) {
+      throw new EveryAppError(
+        "RELEASE_INVALID",
+        `${tarball} isn't ${kindName}: its ${name} Worker sets unsafe.`,
+      );
     }
     const manifest = (
       config as {
@@ -348,7 +359,9 @@ const RELEASE_NAMES: Record<ReleaseKind, { a: string; the: string }> = {
  * Extract a release of `kind` into a private temp dir and check what every
  * release must be: only that kind's own files, a release.json of that kind
  * that `schema` reads, in a Build Output format this CLI deploys, whose
- * SHA-256 is the one release.json records.
+ * SHA-256 is the one release.json records. A v0 Build Output (a release
+ * published before cf 1.0) is then upgraded to v1 in the extracted copy,
+ * which is what the CLI's cf deploys: `dir` always holds v1.
  */
 export async function extractRelease<T extends z.infer<typeof BaseReleaseSchema>>(
   tarball: string,
@@ -360,7 +373,7 @@ export async function extractRelease<T extends z.infer<typeof BaseReleaseSchema>
   try {
     await extractTarGz(tarball, dir);
     await refuseLinksAndSpecialFiles(dir, tarball, names.a);
-    await refuseModulesOutsideBundles(dir, tarball, names.a);
+    await checkReleaseWorkers(dir, tarball, kind);
     const json: unknown = JSON.parse(
       await fsp.readFile(path.join(dir, "release.json"), "utf8"),
     );
@@ -386,12 +399,12 @@ export async function extractRelease<T extends z.infer<typeof BaseReleaseSchema>
       );
     }
     const manifest = parsed.data;
-    if (manifest.buildOutputVersion !== SUPPORTED_BUILD_OUTPUT) {
+    if (!isBuildOutputVersion(manifest.buildOutputVersion)) {
       throw new EveryAppError("RELEASE_UNSUPPORTED", `${names.the} ${manifest.version} needs a newer everyapp`, {
           fix: "update everyapp (in a checkout: git pull), then run this again",
           data: {
             buildOutputVersion: manifest.buildOutputVersion,
-            supported: SUPPORTED_BUILD_OUTPUT,
+            supported: [...BUILD_OUTPUT_VERSIONS],
           },
         });
     }
@@ -403,6 +416,14 @@ export async function extractRelease<T extends z.infer<typeof BaseReleaseSchema>
         { data: { expected: manifest.sha256, actual } },
       );
     }
+    const versions = await buildOutputVersionsIn(dir);
+    if (versions.length !== 1 || versions[0] !== manifest.buildOutputVersion) {
+      throw new EveryAppError(
+        "RELEASE_INVALID",
+        `${tarball} isn't ${names.a}: its release.json says Build Output ${manifest.buildOutputVersion}, but it holds ${versions.length ? versions.join(", ") : "none"}.`,
+      );
+    }
+    await upgradeBuildOutput(dir);
     return { dir, manifest, cleanup };
   } catch (error) {
     await cleanup();

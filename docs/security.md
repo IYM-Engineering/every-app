@@ -137,6 +137,7 @@ per package (`pnpm -C <package> exec vitest run <file>`, the Gateway with
 | B3 | A tool call runs on an identity minted for that call alone | `packages/sdk/src/server/toolsEndpoint.test.ts` :: only accepts an identity minted for this exact call |
 | B4 App → Gateway | A caller is the registry row its binding props name (its Worker, in its organization, by the app's id or, after a rename, an id it had), or nothing | `apps/every-app-gateway/src/server/app-gateway-entrypoint.test.ts` :: accepts valid props that match an active registry row |
 | B4 | A provider key never reaches an app | `apps/every-app-gateway/src/server/ai-proxy.test.ts` :: forwards request to OpenAI with gateway-managed key and strips internal headers |
+| B4 | An app can call only the exact tool and risk it declared, with the target's opt-in, the person's consent for that tool and purpose, and current access to both apps in the same organization | `apps/every-app-gateway/src/server/toolbus/app-call.sqlite.test.ts` :: binds the signed-in member to one tool and audits the caller without message content, limits consent to the reviewed request and checks revocation on the next call, allows all requested tools together and requires fresh consent if the purpose changes |
 | B4 | A capability call carries the Gateway's key and nothing the app sent | `apps/every-app-gateway/src/server/integration-proxy.test.ts` :: forwards a call with the gateway's key and nothing the app sent |
 | B4 | A person's OAuth token is used only for that person, by apps that person allowed, on that provider's hosts. It never holds a scope no app asked for. An MCP app's own row (`<id>-mcp`) keeps what its server grants: the token goes to that server alone | `apps/every-app-gateway/src/server/oauth/spec-flow.sqlite.test.ts` :: refuses a token carrying scopes beyond what the app asked; `apps/every-app-gateway/src/server/oauth/spec-flow.sqlite.test.ts` :: refuses a call from an app the person hasn't allowed |
 | B4 | A remote MCP app's key or OAuth client is a provider row (`<id>-mcp`) bound to the server's host; a key set for another spec of the row is sent nowhere | `apps/every-app-gateway/src/server/remote-mcp/remote-mcp.sqlite.test.ts` :: sends nothing with a key set for another spec of its row |
@@ -240,9 +241,10 @@ From `docs/hosted-vision.md`, section 3:
     Gateway uses (it lists accounts, opens a session and sends requests),
     and it stays valid there after Unlink until they revoke it at Composio.
     Each request and answer of an account used from Composio passes through
-    Composio, which holds the token. An allowed app can use every service
-    the connection holds and do whatever those accounts allow there: the
-    Gateway can't see or narrow their scopes. That a call goes out with the
+    Composio, which holds the token. An app can use only the services
+    its declared and approved scopes select. Within those services it can
+    do whatever the chosen accounts allow. The Gateway can't see or narrow
+    their scopes. That a call goes out with the
     account the person chose and no other follows Composio's API reference
     and was not checked on the real service. A person who approves a
     sign-in page someone else sent them links their Composio to that
@@ -274,20 +276,6 @@ The full ranked list as of 2026-11-02, fixed items included, is
 Documented, not gaps: memberships, organization status and registry rows are
 cached for up to 30 seconds per isolate; an identity JWT lives 120 seconds; a
 session no one revokes lasts up to 7 days.
-
-## The security review
-
-Run `pnpm security-review` before a pull request that touches the perimeter,
-identity, Cloudflare Access, OAuth, tokens or secrets (the security-review
-skill, `.claude/skills/security-review/SKILL.md`). It is one restricted,
-read-only Claude Code run over the branch's diff, with this repository's
-boundaries (`scripts/security-review/scan-instructions.md`), its
-false-positive rules (`scripts/security-review/false-positives.md`) and this
-page; `packages/cli/src/lib/securityReview.test.ts` pins its behaviour with a
-fake `claude`. It is advisory, runs where you run, and has no CI job. Apps
-get their own checklist in the agent docs
-(`landing-page/content/agent/security-review.md`, served at
-https://everyapp.com/docs/agent/security-review).
 
 ## Reporting a problem
 

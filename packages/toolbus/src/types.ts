@@ -88,16 +88,19 @@ export interface McpPrincipal {
   organizationName?: string;
   orgRole: string;
   /**
-   * How the caller authenticated. `id` is a PAT id or an OAuth connection
+   * How the caller authenticated. `id` is a calling app slug, a PAT id or an OAuth connection
    * id: never a secret. `clientName` is the
    * connected AI app's own name (self-asserted unless its client id is a
    * verified domain), for display.
    */
   credential: {
-    kind: "pat" | "session" | "dev" | "oauth";
     id: string;
     clientName?: string;
-  };
+  } & (
+    | { kind: "pat" | "session" | "dev" | "oauth" }
+    // The slug identifies the caller in audit logs. Ownership survives renames.
+    | { kind: "app"; rowId: string }
+  );
   access: McpAccess;
   /**
    * Which apps the credential reaches: every app the person can use
@@ -277,6 +280,12 @@ export interface ToolBusDeps {
   callTimeoutMs?: number;
   /** How often a held `subscriptions/listen` stream re-reads the view. Default 30 s. */
   listenPollMs?: number;
+  /** Reserve a stream across hosts, returning its release callback or null at capacity. */
+  reserveListen?(
+    holder: string,
+    limit: number,
+    until: number,
+  ): Promise<(() => void) | null>;
   /** How long a `subscriptions/listen` stream is held before it ends gracefully. Default 10 min. */
   listenMaxMs?: number;
 }

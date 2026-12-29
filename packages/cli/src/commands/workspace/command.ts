@@ -1,5 +1,5 @@
 /**
- * `everyapp workspace …`: Manage workspace from the terminal. Each command
+ * `everyapp workspace …`: Settings from the terminal. Each command
  * but `reset-link` and `invite-link` is one of the Gateway's own tools
  * (`everyapp_workspace_*`, `everyapp_my_*`, `everyapp_revoke_*`), run as you
  * through its admin API (lib/gatewayApi; `everyapp call` reaches the same
@@ -120,7 +120,7 @@ const inviteCommand = buildCommand({
     fullDescription: docs("everyapp_workspace_invite", [
       "The answer says whether it was mailed. Where the Gateway",
       `sends no email, ${CLI} workspace invite-link <email> prints the link (under your Cloudflare login),`,
-      "or copy it from Admin → Users.",
+      "or copy it from Settings → Members.",
       "",
       "Examples:",
       `  ${CLI} workspace invite ann@example.com`,
@@ -138,7 +138,7 @@ const inviteLinkCommand = buildCommand({
   docs: {
     brief: "Print a new link for a pending invitation, under the Cloudflare login (for a Gateway that sends no email)",
     fullDescription: [
-      "The same as Admin → Users → Copy invite link: a new invite link for a pending, unexpired",
+      "The same as Settings → Members → Copy invite link: a new invite link for a pending, unexpired",
       "invitation of the install organization, made with your Cloudflare login. Earlier links keep",
       "working until the invitation is accepted or canceled. Hand the link to the person yourself.",
       "",
@@ -585,7 +585,7 @@ const tokensCommand = buildCommand({
   docs: {
     brief: "Your personal access tokens for the organization (never a token's value)",
     fullDescription: docs("everyapp_my_tokens", [
-      "Tokens are made under Manage workspace → Tokens only.",
+      "Tokens are made under Settings → Access tokens only.",
       "",
       `Example:\n  ${CLI} workspace tokens --all`,
     ]),
@@ -622,6 +622,43 @@ const connectionRevokeCommand = buildCommand({
   docs: {
     brief: "Revoke one of your AI connections: the client is out on its next request",
     fullDescription: docs("everyapp_revoke_connection", [`Example:\n  ${CLI} workspace connection revoke mcpc_…`]),
+  },
+});
+
+const appPermissionsCommand = buildCommand({
+  loader: async () => (await import(".")).appPermissions,
+  parameters: {
+    positional: {
+      kind: "tuple",
+      parameters: [
+        { placeholder: "app", brief: "The app that defines the permissions, e.g. openmail", parse: String, optional: true },
+      ],
+    },
+    flags: {
+      ...apiFlags,
+      for: { kind: "parsed", parse: String, optional: true, placeholder: "app", brief: "Show permissions for one connected app, e.g. signals" },
+      after: { kind: "parsed", parse: String, optional: true, placeholder: "cursor", brief: "Continue from the previous page’s nextAfter" },
+    },
+  },
+  docs: {
+    brief: "Browse permissions by app",
+    fullDescription: docs("everyapp_my_app_permissions", [
+      "Choose an app to see who has access. Select a connection to inspect its permissions. Results come in pages of 10.",
+      "",
+      `Examples:\n  ${CLI} workspace app-permissions\n  ${CLI} workspace app-permissions openmail\n  ${CLI} workspace app-permissions openmail --for signals`,
+    ]),
+  },
+});
+
+const appPermissionRevokeCommand = buildCommand({
+  loader: async () => (await import(".")).appPermissionRevoke,
+  parameters: {
+    positional: { kind: "tuple", parameters: [{ placeholder: "id", brief: "Permission ID from workspace app-permissions", parse: String }] },
+    flags: apiFlags,
+  },
+  docs: {
+    brief: "Remove one permission you granted an app",
+    fullDescription: docs("everyapp_revoke_app_permission", [`Example:\n  ${CLI} workspace app-permission revoke 3f2a…`]),
   },
 });
 
@@ -776,6 +813,11 @@ export const workspaceRoutes = buildRouteMap({
     audit: auditCommand,
     tokens: tokensCommand,
     token: tokenRoutes,
+    "app-permissions": appPermissionsCommand,
+    "app-permission": buildRouteMap({
+      routes: { revoke: appPermissionRevokeCommand },
+      docs: { brief: "Revoke one of your app permissions" },
+    }),
     connections: connectionsCommand,
     connection: connectionRoutes,
     "linked-dev": linkedDevCommand,

@@ -69,6 +69,7 @@ export async function createHyperdrive(
   name: string,
   origin: HyperdriveOrigin,
   caching: HyperdriveCaching = "off",
+  originConnectionLimit?: number,
 ): Promise<string> {
   const config = await runCfJson(
     cf,
@@ -79,6 +80,9 @@ export async function createHyperdrive(
           name,
           origin,
           ...(caching === "off" ? { caching: { disabled: true } } : {}),
+          ...(originConnectionLimit !== undefined
+            ? { origin_connection_limit: originConnectionLimit }
+            : {}),
         },
       },
       args: (files) => ["hyperdrive", "create", "--body", `@${files["hyperdrive.json"]!}`],
@@ -89,19 +93,26 @@ export async function createHyperdrive(
 }
 
 /**
- * Change a config in place (`cf hyperdrive update`, a PATCH: what the body
+ * Change a config in place (`cf hyperdrive edit`, a PATCH: what the body
  * leaves out stays as it is): point it at a new origin (a moved database,
  * new credentials), turn its caching off, or back on.
  */
 export async function updateHyperdrive(
   cf: CfRunner,
   id: string,
-  change: { origin?: HyperdriveOrigin; caching?: HyperdriveCaching },
+  change: {
+    origin?: HyperdriveOrigin;
+    caching?: HyperdriveCaching;
+    originConnectionLimit?: number;
+  },
 ): Promise<void> {
   const body = {
     ...(change.origin ? { origin: change.origin } : {}),
     ...(change.caching
       ? { caching: { disabled: change.caching === "off" } }
+      : {}),
+    ...(change.originConnectionLimit !== undefined
+      ? { origin_connection_limit: change.originConnectionLimit }
       : {}),
   };
   await runCfJson(
@@ -109,7 +120,7 @@ export async function updateHyperdrive(
     {
       plane: "account",
       files: { "hyperdrive.json": body },
-      args: (files) => ["hyperdrive", "update", id, "--body", `@${files["hyperdrive.json"]!}`],
+      args: (files) => ["hyperdrive", "edit", id, "--body", `@${files["hyperdrive.json"]!}`],
     },
     HyperdriveConfigOutput,
   );

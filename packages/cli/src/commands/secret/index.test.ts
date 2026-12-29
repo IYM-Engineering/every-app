@@ -23,12 +23,14 @@ import { applyGateway } from "@/lib/gateway/apply";
 import { readInstall, writeInstall } from "@/lib/gateway/install";
 import { addProvider, removeProvider } from "@/lib/gateway/providers";
 import { readApp, register } from "@/lib/gateway/registry";
+import { LeasePurpose, readLease } from "@/lib/gateway/lease";
 import { openRelease, type GatewayRelease } from "@/lib/gateway/release";
 import { ensureGatewayResources } from "@/lib/gateway/resources";
 import type { EveryAppCliManifest } from "@/lib/manifest";
 import { createNdjsonSink } from "@/lib/output/events";
 import { ACCOUNT_ID, FakeCloudflare } from "@/test/fakeCloudflare";
 import { buildGatewayRelease, releaseSource } from "@/test/gatewayRelease";
+import { holdLease } from "@/test/holdLease";
 import { GatewayWorker } from "@/test/gatewayWorker";
 import { makeTestHome } from "@/test/home";
 import { deployApp } from "../deploy/deployApp";
@@ -55,6 +57,17 @@ const SEO: EveryAppCliManifest = {
 
 /** An app with no secrets of its own and nothing that needs a Gateway setting. */
 const NOTES: EveryAppCliManifest = { id: "notes", resources: { d1: ["DB"] } };
+
+/** OpenSEO's shape: DataForSEO, or treg, which resells it (one of the two). */
+const PAIR: EveryAppCliManifest = {
+  id: "pair",
+  resources: { d1: ["DB"] },
+  capabilities: { dataforseo: { access: "read" }, treg: { access: "read" } },
+  features: {
+    dataforseo: { name: "DataForSEO", why: "SEO data.", capabilities: ["dataforseo"] },
+    treg: { name: "treg", why: "SEO data, bought from treg.", capabilities: ["treg"] },
+  },
+};
 
 /**
  * An app that says what each setting is for (object entries), with what
@@ -307,19 +320,44 @@ describe("secret set routes each name by what it is", () => {
     ]);
   });
 
+  it("doesn't hold the Gateway while it waits for the app, which a delete holds as it waits for the Gateway", async () => {
+    const dir = appDir(TODO);
+    const workerName = await deploy(dir, TODO);
+    vi.useFakeTimers({ toFake: ["setTimeout"] });
+    try {
+      const deleting = await holdLease(db(), `app:${workerName}`, LeasePurpose.AppDelete, "todo");
+      const setting = set(dir, "GITHUB_TOKEN", "OPENAI_API_KEY");
+      await vi.waitFor(() =>
+        expect(events).toContainEqual(
+          expect.objectContaining({ step: "app.lease", message: expect.stringContaining("Waiting for a delete of todo to finish") }),
+        ),
+      );
+      await expect(readLease(db(), "gateway")).resolves.toBeNull();
+      await deleting.release();
+      await vi.advanceTimersByTimeAsync(5_000);
+      await setting;
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(gatewayWorker().secrets["OPENAI_API_KEY"]).toBe("sk-openai");
+    expect(account.workers.get(workerName)!.secrets["GITHUB_TOKEN"]).toBe("ghp_token");
+  });
+
   it("names only what is left when a later Worker fails, so no value is asked twice", async () => {
     const dir = appDir(TODO);
     const workerName = await deploy(dir, TODO);
     account.cf.override(
-      (args) => args.slice(0, 3).join(" ") === "workers secrets bulk" && args.includes(workerName),
-      { exitCode: 1, stderr: "┌ Error\n│ Authentication error [code: 10000]\n└\n" },
+      (args) => args.slice(0, 3).join(" ") === "workers secrets bulk-edit" && args.includes(workerName),
+      { exitCode: 1, stderr: `┌ Error\n│ Authentication error [code: 10000] for ${VALUES["GITHUB_TOKEN"]}\n└\n` },
     );
 
     await expect(set(dir, "OPENAI_API_KEY", "GITHUB_TOKEN")).rejects.toMatchObject({
       code: "SECRETS_PARTIALLY_APPLIED",
-      message: expect.stringMatching(
-        /^Couldn't set GITHUB_TOKEN on todo\nCloudflare said: .*Authentication error.*\nOPENAI_API_KEY is set; only GITHUB_TOKEN is left\.$/,
-      ),
+      message: [
+        "Couldn't set GITHUB_TOKEN on todo",
+        "Cloudflare said: Authentication error [code: 10000] for [redacted]",
+        "OPENAI_API_KEY is set; only GITHUB_TOKEN is left.",
+      ].join("\n"),
       rerun: "pnpm everyapp secret set GITHUB_TOKEN",
       data: { left: ["GITHUB_TOKEN"], applied: { gateway: { names: ["OPENAI_API_KEY"] } } },
     });
@@ -937,6 +975,39 @@ describe("secret list", () => {
     events = [];
     await listSecrets({ flags: { ...flags, verbose: true }, out: out(), cwd: dir, createCf });
     expect(done()!["message"]).toContain("EVERY_APP_ORG_ID            todo     ✓ set");
+  });
+
+  it("says one of a pair the app needs one of, as configure does: not set (or the other), then not needed", async () => {
+    await deploy(appDir(PAIR), PAIR);
+    const elsewhere = emptyDir();
+    const table = async (appId?: string) => {
+      events = [];
+      await list(elsewhere, appId);
+      return (done()!["message"] as string)
+        .split("\n")
+        .filter((line: string) => /(DATAFORSEO|TREG)_/.test(line) && /Gateway +/.test(line));
+    };
+
+    expect(await table("pair")).toEqual([
+      "DATAFORSEO_API_KEY  Gateway  not set (or treg)",
+      "TREG_API_TOKEN      Gateway  not set (or DataForSEO)",
+    ]);
+    // The every-app listing says the same, under the app's id.
+    expect(await table()).toEqual([
+      "pair  DATAFORSEO_API_KEY  Gateway  not set (or treg)",
+      "pair  TREG_API_TOKEN      Gateway  not set (or DataForSEO)",
+    ]);
+    gatewayWorker().secrets["DATAFORSEO_API_KEY"] = "login:password";
+    expect(await table("pair")).toEqual([
+      "DATAFORSEO_API_KEY  Gateway  ✓ set",
+      "TREG_API_TOKEN      Gateway  not needed",
+    ]);
+    delete gatewayWorker().secrets["DATAFORSEO_API_KEY"];
+    gatewayWorker().secrets["TREG_API_TOKEN"] = "set";
+    expect(await table("pair")).toEqual([
+      "DATAFORSEO_API_KEY  Gateway  not needed",
+      "TREG_API_TOKEN      Gateway  ✓ set",
+    ]);
   });
 
   it("says which setting is optional, and when the app is ready, by name from anywhere", async () => {

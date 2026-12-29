@@ -1,50 +1,52 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { MeetingDetail } from "@shared/contract";
 import { EmptyState, ErrorState, MeetingScreen, ScreenBody, useElapsed, type LiveState, type MeetingTab } from "@every-app/desktop-ui";
-import { Skeleton } from "@every-app/desktop-ui/components/skeleton";
+import { CalendarXIcon } from "@phosphor-icons/react";
 import { copyLink, draftKey, useRun, useStartRecording, useStopRecording } from "../actions";
-import { api, cleanError, keys } from "../api";
+import { cleanError, keys, meOptions } from "../api";
+import { isGone } from "../store/sync";
+import { useEdits, useFolders, useMeeting, useTemplates } from "../store/react";
 import { useJottings } from "../jottings";
 import { useRecordingElapsed } from "../useRecordingElapsed";
 import { meetingForView, recordingHereOf } from "../meeting-view";
-import { SLOW_CONNECTION, transcriptWantedFor, wantTranscript } from "../recording";
+import { transcriptWantedFor, wantTranscript } from "../recording";
 import { transcriptionNoteOf } from "../connection";
-import { mergeSegments, partialOf, useLevels, useLiveTranscript } from "../live";
+import { liveLevels, mergeSegments, partialOf, useLiveTranscript } from "../live";
 import { accountFrom } from "../map";
 import { notify } from "../notice";
 import { useAppState } from "../bridge";
-
-const busy = (m: MeetingDetail | undefined) => m?.status === "recording" || m?.status === "processing";
+import { onThisMac } from "../gateway";
 
 export function MeetingPage({ id, tab }: { id: string; tab?: MeetingTab }) {
   const state = useAppState();
   const navigate = useNavigate();
   const run = useRun();
+  const edit = useEdits();
   const client = useQueryClient();
   const stop = useStopRecording();
-  const query = useQuery({
-    queryKey: keys.meeting(id),
-    queryFn: () => api.meeting(id).then((r) => r.meeting),
-    // While it records or its notes are written, look again every few seconds.
-    refetchInterval: (q) => (busy(q.state.data) ? 4000 : false),
-  });
-  const folders = useQuery({ queryKey: keys.folders, queryFn: () => api.folders().then((r) => r.folders) });
-  const templates = useQuery({ queryKey: keys.templates, queryFn: api.templates });
-  const me = useQuery({ queryKey: keys.me, queryFn: api.me });
+  // From the local copy, at once; a fetch behind it brings the page up to date.
+  const page = useMeeting(id);
+  const folders = useFolders();
+  const templates = useTemplates();
+  const me = useQuery(meOptions);
   const rec = state?.recording;
   const recordingHere = recordingHereOf(rec, id);
-  // Cached data, or (recording here, nothing fetched yet) the recording snapshot: never an error
+  // The stored page, or (recording here, nothing fetched yet) the recording snapshot: never an error
   // page over a notepad someone is typing in.
-  const meeting = meetingForView(query.data, rec, id, state?.auth.email ?? null);
-  const [jottings, setJottings] = useJottings(id, query.data?.jottings, !!query.data);
-  const levels = useLevels();
+  const meeting = meetingForView(page.meeting, rec, id, state?.auth.email ?? null);
+  const [jottings, setJottings] = useJottings(id, page.meeting?.jottings, !!page.meeting);
   const transcript = useLiveTranscript();
   const elapsedMs = useRecordingElapsed(recordingHere ? rec : undefined);
   // Main sets `stopping`/`stoppingSince` from Stop until everything is saved; it doesn't tick.
   const stopping = recordingHere && (rec.stopping === true || rec.state === "stopping");
   const stoppingMs = useElapsed(stopping ? (rec.stoppingSince ?? null) : null);
+
+  // Only when a line is saved or committed: not at every word still being spoken.
+  const saved = meeting?.segments;
+  const spoken = recordingHere && transcript.meetingId === id ? transcript.segments : undefined;
+  const segments = useMemo(() => (saved && spoken ? mergeSegments(saved, spoken) : saved), [saved, spoken]);
 
   const [finishing, setFinishing] = useState(false);
   // The recorder bar's Transcript button on another page led here: the screen opens with the live
@@ -54,13 +56,12 @@ export function MeetingPage({ id, tab }: { id: string; tab?: MeetingTab }) {
   useEffect(() => {
     if (shownYet) wantTranscript(null);
   }, [id, shownYet]);
-  if (!meeting && query.isPending) return <Loading />;
+  if (!meeting && (page.pending || !page.error)) return <Loading />;
   if (!meeting) {
+    const message = isGone(page.error) ? "This meeting was deleted, or you no longer have access to it." : cleanError(page.error);
     return (
-      <ScreenBody>
-        <div className="pt-6">
-          <ErrorState message={cleanError(query.error)} onRetry={() => void query.refetch()} />
-        </div>
+      <ScreenBody width="doc">
+        <ErrorState panel message={message} onRetry={page.refetch} />
       </ScreenBody>
     );
   }
@@ -71,21 +72,18 @@ export function MeetingPage({ id, tab }: { id: string; tab?: MeetingTab }) {
           meetingId: id,
           title: meeting.title,
           startedAt: rec.startedAt ?? meeting.startsAt,
-          mode: rec.mode ?? "realtime",
           mic: rec.mic ?? "ok",
           system: rec.system ?? "ok",
         },
-        levels,
+        levels: liveLevels,
         partial: transcript.meetingId === id ? partialOf(transcript) : { me: "", them: "" },
         elapsedMs,
       }
     : null;
-  const shown: MeetingDetail =
-    recordingHere && transcript.meetingId === id
-      ? { ...meeting, segments: mergeSegments(meeting.segments, transcript.segments) }
-      : meeting;
-  const touched = [keys.meeting(id), keys.allMeetings] as const;
-  const appUrl = state?.auth.appUrl?.replace(/\/$/, "") ?? "";
+  const shown: MeetingDetail = segments && segments !== meeting.segments ? { ...meeting, segments } : meeting;
+  // On this Mac: nobody to share with, no page in a browser, and the notes are the person's own.
+  const local = onThisMac(state);
+  const appUrl = local ? "" : (state?.auth.appUrl?.replace(/\/$/, "") ?? "");
   const shareUrl = (linkId: string) => `${appUrl}/s/${linkId}`;
   // The meeting's page in the web app, which signs the reader in and checks they may read it.
   const teamUrl = appUrl ? `${appUrl}/meetings/${id}` : undefined;
@@ -99,57 +97,55 @@ export function MeetingPage({ id, tab }: { id: string; tab?: MeetingTab }) {
         void navigate({ to: "/meetings/$id", params: { id }, search: next === "notes" ? {} : { tab: next }, replace: true })
       }
       meeting={shown}
+      writtenNotes={!local}
+      sharing={!local}
       phase={recordingHere ? "during" : "after"}
       jottings={jottings}
       onJottingsChange={setJottings}
       live={live}
       defaultTranscriptOpen={recordingHere && openTranscript}
-      // With the person's own server the helper's words are the warning (their server, not the connection).
-      warning={recordingHere && rec.warning ? (rec.mode === "custom" ? rec.warning : SLOW_CONNECTION) : null}
-      warningDetail={recordingHere ? rec.warning : null}
+      // The helper's own words: audio the speech model never wrote down.
+      warning={recordingHere ? (rec.warning ?? null) : null}
       transcription={recordingHere ? transcriptionNoteOf(state) : null}
       stopping={stopping}
       stoppingMs={stopping ? stoppingMs : undefined}
-      folders={folders.data ?? []}
-      templates={templates.data?.templates ?? []}
+      folders={folders.status === "ready" ? folders.data : []}
+      templates={templates.status === "ready" ? templates.data.templates : []}
       orgName={accountFrom(me.data, state?.auth)?.orgName ?? "Team"}
       onStop={() => void stop()}
-      onRetitle={(title) => void run(() => api.patchMeeting(id, { title }), "Couldn't rename it.", touched)}
-      onSaveNotes={(markdown) => void run(() => api.editNotes(id, markdown), "Couldn't save the notes.", touched)}
+      onRetitle={(title) => void run(() => edit.retitle(id, title), "Couldn't rename it.")}
+      onSaveNotes={(markdown) => void run(() => edit.editNotes(id, markdown), "Couldn't save the notes.")}
       onFinish={
         meeting.mine && meeting.status === "recording" && !recordingHere
           ? () => {
               setFinishing(true);
-              void run(() => api.finishMeeting(id), "Couldn't finish it.", touched).finally(() => setFinishing(false));
+              void run(() => edit.finish(id), "Couldn't finish it.").finally(() => setFinishing(false));
             }
           : undefined
       }
       finishing={finishing}
       onRetryNotes={() =>
-        void run(() => api.patchMeeting(id, { templateId: meeting.template.id || null }), "Couldn't start the notes again.", touched)
+        void run(() => edit.setTemplate(id, meeting.template.id || null), "Couldn't start the notes again.")
       }
       onChangeTemplate={(templateId) =>
         void run(async () => {
-          const { rewriting } = await api.patchMeeting(id, { templateId });
-          if (rewriting) notify("Rewriting the notes…");
-        }, "Couldn't change the template.", touched)
+          if (await edit.setTemplate(id, templateId)) notify("Rewriting the notes…");
+        }, "Couldn't change the template.")
       }
       onToggleFolder={(folderId, filed) =>
         void run(async () => {
-          if (!filed) return api.unfileMeeting(folderId, id);
-          const { shared } = await api.fileMeeting(folderId, id);
-          if (shared) notify("Shared with the team.");
-        }, "Couldn't change the folder.", [...touched, keys.folders])
+          if (await edit.setFiled(id, folderId, filed)) notify("Shared with the team.");
+        }, "Couldn't change the folder.")
       }
-      onSetVisibility={(visibility) => void run(() => api.patchMeeting(id, { visibility }), "Couldn't change who sees it.", touched)}
+      onSetVisibility={(visibility) => void run(() => edit.setVisibility(id, visibility), "Couldn't change who sees it.")}
       onCreateShareLink={() =>
         void run(async () => {
-          const { link } = await api.createShareLink(id);
+          const link = await edit.createShareLink(id);
           const copied = await copyLink(link.url);
           notify(copied ? "Link made and copied." : "Link made. Copy it from the box above.");
-        }, "Couldn't make a link.", touched)
+        }, "Couldn't make a link.")
       }
-      onRevokeShareLink={(linkId) => void run(() => api.revokeShareLink(id, linkId), "Couldn't turn off the link.", touched)}
+      onRevokeShareLink={(linkId) => void run(() => edit.revokeShareLink(id, linkId), "Couldn't turn off the link.")}
       onCopyShareLink={(linkId) =>
         void copyLink(shareUrl(linkId)).then((copied) =>
           copied ? notify("Link copied.") : notify("Couldn't copy the link.", "error"),
@@ -160,15 +156,12 @@ export function MeetingPage({ id, tab }: { id: string; tab?: MeetingTab }) {
         meeting.mine && !recordingHere
           ? async () => {
               try {
-                await api.deleteMeeting(id);
+                // Home first, so this page isn't still asking for a meeting that's gone.
+                await edit.remove(id, () => navigate({ to: "/", replace: true }));
               } catch (error) {
                 throw new Error(`Couldn't delete it. ${cleanError(error)}`.trim());
               }
-              // Home first, so this page isn't still asking for a meeting that's gone.
-              await navigate({ to: "/", replace: true });
               client.removeQueries({ queryKey: keys.meeting(id) });
-              void client.invalidateQueries({ queryKey: keys.allMeetings });
-              void client.invalidateQueries({ queryKey: keys.folders });
               notify("Meeting deleted.");
             }
           : undefined
@@ -186,16 +179,16 @@ export function MeetingPage({ id, tab }: { id: string; tab?: MeetingTab }) {
 
 function Loading() {
   return (
-    <ScreenBody>
-      <div aria-busy className="flex flex-col gap-4 pt-6">
-        <Skeleton className="h-8 w-2/3" />
-        <div className="flex gap-2">
-          <Skeleton className="h-7 w-32 rounded-full" />
-          <Skeleton className="h-7 w-28 rounded-full" />
-        </div>
-        <Skeleton className="mt-6 h-4 w-11/12" />
-        <Skeleton className="h-4 w-4/5" />
-        <Skeleton className="h-4 w-3/5" />
+    <ScreenBody width="doc">
+      <div aria-busy aria-label="Loading" className="o-mtg-loading">
+        <span className="o-ghost" style={{ width: "50%", height: 24 }} />
+        <span className="o-mtg-loading-chips">
+          <span className="o-ghost" style={{ width: 128, height: 28 }} />
+          <span className="o-ghost" style={{ width: 112, height: 28 }} />
+        </span>
+        <span className="o-ghost" style={{ width: "92%" }} />
+        <span className="o-ghost" style={{ width: "80%" }} />
+        <span className="o-ghost" style={{ width: "60%" }} />
       </div>
     </ScreenBody>
   );
@@ -210,8 +203,8 @@ export function UpcomingPage({ eventId }: { eventId: string }) {
   if (!state) return <Loading />;
   if (!event) {
     return (
-      <ScreenBody>
-        <EmptyState title="This event isn't on your calendar anymore" className="mt-6">
+      <ScreenBody width="doc">
+        <EmptyState panel icon={CalendarXIcon} title="This event isn't on your calendar anymore">
           It may have moved or been cancelled.
         </EmptyState>
       </ScreenBody>

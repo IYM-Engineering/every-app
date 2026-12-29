@@ -15,7 +15,7 @@
 import { isRegistryWorkerName, type GatewayNames } from "@every-app/perimeter/manifest";
 import type { D1Database } from "@/lib/cf/d1";
 import type { CfRunner } from "@/lib/cf/runner";
-import { getWorkerDeployment } from "@/lib/cf/workers";
+import { getWorkerDeployment, listWorkers } from "@/lib/cf/workers";
 
 const DESIRED_APPS = `SELECT apps.app_slug, apps.worker_name, apps.hostname, apps.status,
   organization_keys.org_key,
@@ -65,16 +65,29 @@ export interface DesiredState {
   missing: Array<{ appId: string; workerName: string }>;
 }
 
-/** Whether a Worker exists, asked once per Worker for a whole deploy. */
+/**
+ * Whether a Worker exists, from one listing of the account's Workers for a
+ * whole deploy. A Worker the listing lacks is asked for by name before it
+ * counts as missing, since the Gateway stops routing to a missing one: the
+ * listing may be cut short, refused, or from just before its first deploy.
+ */
 export function workerExistence(
   cf: CfRunner,
 ): (workerName: string) => Promise<boolean> {
   const known = new Map<string, Promise<boolean>>();
+  let listed: Promise<Set<string>> | undefined;
+  const isListed = async (workerName: string) => {
+    listed ??= listWorkers(cf).then(
+      (workers) => new Set(workers.map((worker) => worker.name)),
+      () => new Set(),
+    );
+    return (await listed).has(workerName);
+  };
   return (workerName) => {
     let exists = known.get(workerName);
     if (!exists) {
-      exists = getWorkerDeployment(cf, workerName).then(
-        (deployment) => deployment !== null,
+      exists = isListed(workerName).then(
+        async (found) => found || (await getWorkerDeployment(cf, workerName)) !== null,
       );
       known.set(workerName, exists);
     }
@@ -89,6 +102,7 @@ export async function readDesiredState(
   workerExists: (workerName: string) => Promise<boolean>,
   /** The Gateway's names: its apps' Workers are named after it. */
   names: Pick<GatewayNames, "name">,
+  progress?: (completed: number, total: number) => void,
 ): Promise<DesiredState> {
   const [rows = []] = await db.run([{ sql: DESIRED_APPS }]);
   const named: BoundApp[] = [];
@@ -114,9 +128,15 @@ export async function readDesiredState(
   }
 
   const exists: boolean[] = [];
+  let completed = 0;
+  if (named.length) progress?.(0, named.length);
   for (let i = 0; i < named.length; i += EXISTENCE_CHECKS_AT_ONCE) {
     const batch = named.slice(i, i + EXISTENCE_CHECKS_AT_ONCE);
-    exists.push(...(await Promise.all(batch.map((app) => workerExists(app.workerName)))));
+    exists.push(...(await Promise.all(batch.map(async (app) => {
+      const present = await workerExists(app.workerName);
+      progress?.(++completed, named.length);
+      return present;
+    }))));
   }
   const apps = named.filter((_app, index) => exists[index]);
   const missing = named

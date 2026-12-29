@@ -71,6 +71,7 @@ import {
   users,
   verifications,
 } from "@/db/schema";
+import { AppToolGrantRepository } from "@/server/repositories/AppToolGrantRepository";
 import { EventRepository } from "@/server/repositories/EventRepository";
 import { resetAppSetupCacheForTests } from "@/server/app-setup";
 import {
@@ -697,7 +698,7 @@ describe("an admin administering the workspace over /mcp", () => {
       role: "admin",
       expiresAt: expect.any(String),
       emailed: false,
-      next: expect.stringContaining("Admin → Users"),
+      next: expect.stringContaining("Settings → Members"),
     });
     const text = JSON.stringify(invited);
     expect(text).not.toContain("accept-invitation");
@@ -1904,6 +1905,43 @@ describe("a member's own tokens and connections", () => {
     ).toMatchObject({ alreadyRevoked: false });
   });
 
+  it("only lists and revokes the caller's own app permissions", async () => {
+    const targetId = await deploy("mail", "Mail");
+    await AppToolGrantRepository.allow(
+      { organizationId, userId: memberId, callerId: crmRowId, targetId },
+      [
+        {
+          tool: "ping",
+          title: "Ping",
+          risk: "read",
+          permissionHash: "approved",
+        },
+      ],
+    );
+    const list = (as: McpCaller, args = {}) =>
+      data("everyapp_my_app_permissions", args, as);
+    const readOnly = callerFor(memberId, "member", { access: "read" });
+    expect((await list(readOnly))["apps"]).toEqual([
+      { app: "mail", name: "Mail", connections: 1, permissions: 1 },
+    ]);
+    expect((await list(readOnly, { app: "mail" }))["apps"]).toEqual([
+      { app: "crm", name: "CRM", permissions: 1 },
+    ]);
+    const pair = { app: "mail", connectedApp: "crm" };
+    const { grants } = await list(readOnly, pair);
+    expect(grants).toEqual([
+      expect.objectContaining({ fromApp: "crm", toApp: "mail", tool: "ping" }),
+    ]);
+    const [{ id }] = grants as { id: string }[];
+    const revoke = "everyapp_revoke_app_permission";
+    expect(await refusal(revoke, { id }, readOnly)).toContain("Unknown tool");
+    expect((await list(admin()))["apps"]).toEqual([]);
+    expect((await list(admin(), pair))["grants"]).toEqual([]);
+    expect(await refusal(revoke, { id }, admin())).toMatch(/^INVALID_INPUT/);
+    expect(await data(revoke, { id }, member())).toEqual({ revoked: id });
+    expect((await list(member()))["apps"]).toEqual([]);
+  });
+
   it("lists their AI connections and revokes one, saying when it is this very one", async () => {
     const now = new Date();
     for (const [id, userId] of [
@@ -2141,7 +2179,7 @@ describe("the events tools over /mcp", () => {
   const idOf = (answer: Record<string, unknown>) =>
     (answer["subscription"] as { id: string }).id;
 
-  it("adds a webhook and returns the generated secret once: the list never carries it, nor a URL's query, and the row records the agent", async () => {
+  it("adds a webhook and returns the generated secret once: the list never carries it, nor a URL's path or query, and the row records the agent", async () => {
     const added = await addHook({
       url: `${HOOK}?token=receiver-own-token`,
       name: "Slack #ops",
@@ -2154,7 +2192,7 @@ describe("the events tools over /mcp", () => {
       id: expect.stringMatching(/^sub_[0-9a-f]{24}$/),
       name: "Slack #ops",
       sink: "webhook",
-      target: "hooks.example.net/every-app",
+      target: "hooks.example.net",
       events: ["member.*", "cap.reached"],
       enabled: true,
       builtin: null,
@@ -2173,7 +2211,7 @@ describe("the events tools over /mcp", () => {
     const listed = await call("everyapp_workspace_events", {}, admin());
     if (!listed.ok) throw new Error("the list was refused");
     expect(listed.data["subscriptions"]).toEqual([
-      expect.objectContaining({ id, target: "hooks.example.net/every-app" }),
+      expect.objectContaining({ id, target: "hooks.example.net" }),
     ]);
     expect(
       (listed.data["subscriptions"] as Record<string, unknown>[])[0],
@@ -2181,6 +2219,7 @@ describe("the events tools over /mcp", () => {
     for (const text of [listed.text, JSON.stringify(listed.data)]) {
       expect(text).not.toContain(secret);
       expect(text).not.toContain("receiver-own-token");
+      expect(text).not.toContain("/every-app");
     }
     const changed = await data(
       "everyapp_workspace_events_set",

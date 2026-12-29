@@ -36,7 +36,7 @@ Only `id` is required. Everything not declared is private and refused.
 - `previousIds`: the ids the app had before, to rename it (`id: "scribe", previousIds: ["talk"]`). The deploy moves the registered app to the new id after a confirmation: it keeps its Worker, data, secrets and everything the Gateway holds for it, and the old hostname keeps working (page loads redirect; bearer and non-GET requests are served there) until the id leaves this list. The list is the app's history: on a Gateway where no app has or had any of these ids, the app is installed as a new one under `id`. [Renaming an app](/docs/agent/deploy#renaming-an-app)
 - `name`: the display name (default: the id). `description`: one line for the app library. `icon`: the path of an SVG the app serves (`/everyapp-icon.svg`).
 - `compatibilityDate`: `YYYY-MM-DD` for every Worker of the app (default `2026-06-01`).
-- `access`: who can open the app when it is first registered. `admins` (default): owners and admins, who open every app anyway. `everyone`: the app is available to everyone, every member now and later. A redeploy changes nothing; admins manage access in Admin → Apps afterwards.
+- `access`: who can open the app when it is first registered. `admins` (default): owners and admins, who open every app anyway. `everyone`: the app is available to everyone, every member now and later. A redeploy changes nothing; admins manage access in Settings → Installed apps afterwards.
 
 ## `resources`
 
@@ -49,19 +49,41 @@ Bindings the Worker reads from `env`. The deploy creates each in the person's Cl
 | `resources.r2` | `["FILES"]` | Same naming. R2 must be enabled on the account once (`R2_NOT_ENABLED`). |
 | `resources.durableObjects` | `[{ name, className, worker? }]` | `resources.durableObjects[].name` is the binding, `resources.durableObjects[].className` the exported class, `resources.durableObjects[].worker` the helper that defines it (default: the app's Worker). Dropping a class deletes its data: the deploy refuses without `--allow-delete-durable-object-data`. |
 | `resources.workflows` | `[{ name, className, worker? }]` | `W--<binding>`, at most 64 characters. `resources.workflows[].name`, `resources.workflows[].className`, `resources.workflows[].worker` as for Durable Objects. Dropping one needs `--allow-delete-workflows`. |
-| `resources.hyperdrive` | `[{ name, worker?, caching? }]` | Postgres through Hyperdrive ([Postgres](#postgres)). `resources.hyperdrive[].name` is the binding; `resources.hyperdrive[].worker` limits it to one helper; `resources.hyperdrive[].caching` is `off` (default: apps read their own writes) or `default`. |
+| `resources.hyperdrive` | `[{ name, worker?, caching?, originConnectionLimit? }]` | Postgres through Hyperdrive ([Postgres](#postgres)). `resources.hyperdrive[].name` is the binding; `resources.hyperdrive[].worker` limits it to one helper; `resources.hyperdrive[].caching` is `off` (default: apps read their own writes) or `default`; `resources.hyperdrive[].originConnectionLimit` is the soft limit on connections Hyperdrive opens to the database: a whole number, 5 or more, up to [the plan's maximum](https://developers.cloudflare.com/hyperdrive/platform/limits/); left out, a config that exists keeps its current limit, and a new one gets Cloudflare's default. |
 | `resources.queues` | `[{ name, consumer? }]` | [Queues](#queues). |
 | `resources.ai` | `["AI"]` | The Workers AI binding (`env.AI.run()`), account-wide, nothing created. Remote even under `everyapp dev`. Not the Gateway's AI providers (`providers`). |
 | `resources.browser` | `["BROWSER"]` | Browser Rendering (`@cloudflare/puppeteer`), account-wide. Works locally. |
 | `resources.images` | `["IMAGES"]` | Cloudflare Images, account-wide. Works locally. |
 | `resources.vectorize` | `[{ name, dimensions, metric }]` or `[{ name, preset }]` | [Vectorize](#vectorize). |
+| `resources.pipelines` | `[{ name, bucket, table, schema, … }]` | [Pipelines](#pipelines). |
 | `resources.aiGateway` | `[{ name, collectLogs?, cacheTtl? }]` | An AI Gateway of the app's own, id `W-<binding>`. `resources.aiGateway[].name` is the binding (a json `{ id, accountId, url }`); `resources.aiGateway[].collectLogs` (default `true`); `resources.aiGateway[].cacheTtl` seconds (default `0`). Separate from the Gateway's AI proxy. |
 | `resources.sendEmail` | `[{ name, allowedSenderAddresses, … }]` | [Email sending](#email-sending). |
 | `resources.secretsStore` | `[{ name }]` | A Secrets Store secret `W--<binding>`, read with `await env.<NAME>.get()`. `resources.secretsStore[].name` is the binding. The account needs a store (create one once in the dashboard); the value comes from `<BINDING>=` in `.everyapp/secrets.env`. |
 | `resources.analyticsEngine` | `[{ name, dataset? }]` | `resources.analyticsEngine[].name` is the binding; `resources.analyticsEngine[].dataset` defaults to `W--<binding>`. Nothing created; data expires after 90 days. |
 | `resources.artifacts` | `[{ name }]` | A Cloudflare Artifacts namespace `W--<binding>` (git repos the Worker creates). `resources.artifacts[].name` is the binding. Remote under `everyapp dev`. |
 
-Every D1, KV, R2, queue producer and Vectorize binding is on all of the app's Workers.
+Every D1, KV, R2, queue producer, pipeline and Vectorize binding is on all of the app's Workers.
+
+### Basin on R2
+
+In a checkout with Basin support, one entry in `resources.r2` can be an object like `{ name: "lake", catalog: {}, sql: true }`. Use the CLI to deploy it. The browser installer cannot provision Basin.
+
+- `resources.r2[].name` binds the app's own bucket as `env.lake`. Set `resources.r2[].catalog` to `{}` to enable its catalog and bind the connection details as `env.LAKE_CATALOG`.
+- Set `resources.r2[].sql` to `true` to give the main Worker `BASIN_TOKEN` for SQL reads and catalog and storage writes on that bucket. Declaring a plain top-level `BASIN_TOKEN` secret alongside the catalog has the same effect.
+- The deployer's Cloudflare login needs API Token Provisioning and the underlying R2 and Basin permissions. The CLI reuses an existing secret. It tries to revoke tokens it created on CLI removal or when a deploy drops the requirement. If the login cannot delete tokens, an account administrator must revoke the reported ID and retry. You manage any token you supplied yourself.
+
+### Pipelines
+
+A pipeline writes the records a Worker sends into an Iceberg table of the Basin catalog. Use the CLI to deploy it.
+
+- `resources.pipelines[].name` is the binding (at most 53 characters): `await env.<NAME>.send([records])`. `resources.pipelines[].bucket` is the name of the `resources.r2` entry that has `catalog: {}`.
+- The deploy makes a stream `W__<binding>` (lowercase, `_` for `-`), a sink `W__<binding>__sink` and a pipeline `W__<binding>__pipeline`. The sink writes the table `resources.pipelines[].namespace` `.` `resources.pipelines[].table`; both are required, as Cloudflare has no default namespace.
+- `resources.pipelines[].schema` lists the columns: `resources.pipelines[].schema[].name`, `resources.pipelines[].schema[].type` (`string`, `int32`, `int64`, `float32`, `float64`, `bool`, `timestamp`, `json` or `binary`) and `resources.pipelines[].schema[].required` (default `false`). The pipeline drops a record that does not match.
+- `resources.pipelines[].rolling` sets when the sink writes a file: `resources.pipelines[].rolling.intervalSeconds` (at least 60) and `resources.pipelines[].rolling.fileSizeMb` (at least 5). It and `resources.pipelines[].rowGroupMb` are optional. An interval left out is Cloudflare's default, 300 seconds, and a redeploy sets it back. A file size or row group size left out is Cloudflare's default; a deploy that drops one the sink still has stops with `PIPELINE_CONFIG_MISMATCH`, since Cloudflare documents no default to set back.
+- The deploy makes each sink its own Cloudflare API token, with two permissions: Workers R2 Storage Bucket Item Write on the sink's bucket only, and Workers R2 Data Catalog Write on the account (Cloudflare refuses a sink whose catalog permission is limited to one bucket). It can write files to no other bucket and cannot make or delete buckets; it can write to the account's other R2 Data Catalogs. It records only the token's ID. No Worker gets the token. Cloudflare refuses a new token for its first seconds, so the deploy tries the sink again for up to 15 s, then stops with `CF_TIMEOUT`. When the deploy makes the sink again, it makes a new token and revokes the old one. When a deploy removes or renames a pipeline, it revokes that sink's token after the upload, before it records the new version. It tries every such token; for a token it can't revoke, the deploy warns with `PIPELINE_TOKEN_NOT_REVOKED`, and the next deploy tries again. `everyapp delete` revokes the sinks' tokens and keeps the sinks, so records sent before the next deploy are lost; a later deploy gives each sink a new token. The deployer's Cloudflare login needs the same permissions as for `BASIN_TOKEN`.
+- Because that token reaches the account's other catalogs, `deploy` and `install` ask the operator to allow an app's pipelines before they make one, and an unattended run stops with `CONFIRMATION_REQUIRED` until it is rerun with `--allow-account-wide-key`. `--yes` does not cover it. A redeploy asks again only when a pipeline needs a new token: one was added or renamed, its sink is gone, or the app was deleted. The browser installer refuses an app that has pipelines, even an update that drops them.
+- You cannot change the schema, the table or the row group size (`PIPELINE_CONFIG_MISMATCH`). To make a new pipeline, rename the binding and its table. Cloudflare makes no sink for a table that exists, so if a sink is gone and its table stays, the deploy stops with the same code. An account holds at most 20 pipelines.
+- `everyapp delete --purge` and `everyapp teardown` delete the pipeline, then its sink, then its stream, and revoke the sink's token. They keep a stream that another pipeline reads. They do not delete the catalog. R2 refuses to delete a bucket that holds the table's files, so purge keeps that bucket and says so.
 
 ### Queues
 
@@ -165,6 +187,25 @@ features: {
 - `features.<id>.capabilities`, `features.<id>.providers`: ids the feature needs, each declared under `capabilities` or `providers` too. Listed in an optional feature, it no longer blocks the app. `configure` says whether each is set and the one command if not (`everyapp provider add <id>`; `secret set` for a Gateway service such as email).
 
 A name goes in one place: the top level or one feature. A capability or provider belongs to one feature at most. A feature lists something to set.
+
+## `apps`
+
+Under `apps.<id>.tools`, list the tools this app can request in another app in the same organization. Use the target app's id, each tool's local name and its exact risk. Explain the purpose in `apps.<id>.why`. The operator reviews these permissions before installation or deployment. Each person can then approve or decline the entire request on the Gateway.
+
+```ts
+apps: {
+  openmail: {
+    tools: {
+      create_outreach_draft: "write",
+      get_outreach: "read",
+      get_outreach_messages: "read",
+    },
+    why: "Save drafts for review, track their status and show replies to the author.",
+  },
+},
+```
+
+Both apps must use private service bindings. The target must opt in each tool. The signed-in person needs access to both apps on every call. See [Calling another app](/docs/agent/tools#calling-another-app) for the server API and its limits.
 
 ## `ai`
 

@@ -14,6 +14,7 @@
  * strings come from cf's own output and source, and the plan and subdomain
  * ones are unverified until a live account run.
  */
+import { diagnosticRedactor } from "@/lib/output/diagnostics";
 import { outputTail } from "@/lib/output/text";
 type CfErrorKind =
   | "auth"
@@ -41,20 +42,34 @@ export class CfError extends Error {
   readonly kind: CfErrorKind;
   readonly apiCodes: number[];
   readonly exitCode: number | null;
+  /** The status Cloudflare answered with, or null when the output names none. */
+  readonly httpStatus: number | null;
+  readonly networkDrop: boolean;
+  readonly trafficSplitRefusal: boolean;
+  readonly queueHandlerMissing: boolean;
   readonly stderr: string;
   readonly stdout: string;
 
   constructor(
     parsed: ParsedCfError,
     details: { exitCode: number | null; stderr: string; stdout?: string },
+    redact = diagnosticRedactor(process.env),
   ) {
-    super(parsed.message);
+    // Classify the original output, but only retain safe diagnostics. Other
+    // commands quote these in warnings, build tails and structured error data.
+    super(redact(parsed.message));
     this.name = "CfError";
     this.kind = parsed.kind;
     this.apiCodes = parsed.apiCodes;
     this.exitCode = details.exitCode;
-    this.stderr = details.stderr;
-    this.stdout = details.stdout ?? "";
+    const status = /\b(\d{3})\b[^\d\n]*· HTTP \//.exec(details.stderr)?.[1];
+    this.httpStatus = status ? Number(status) : null;
+    this.networkDrop = parsed.kind === "unknown" && NETWORK_DROP.test(parsed.message);
+    this.trafficSplitRefusal = parsed.kind === "strict_conflict" &&
+      TRAFFIC_SPLIT.test(`${details.stdout ?? ""}\n${details.stderr}`);
+    this.queueHandlerMissing = /Queue handler is missing/i.test(parsed.message);
+    this.stderr = redact(details.stderr);
+    this.stdout = redact(details.stdout ?? "");
   }
 }
 
@@ -97,6 +112,21 @@ export class CfOutputError extends Error {
  * on stdout with no box on stderr and exits 1, so it is looked for in both.
  */
 const STRICT_CONFLICT = /Aborting the upload operation because of conflicts/;
+
+/**
+ * cf 1.0's refusal, before uploading, to replace a Worker's traffic split
+ * (a gradual rollout across versions, made outside everyapp) with the new
+ * version at 100% without a person's yes or `--force`: unattended it warns,
+ * prints "Deploy cancelled. The active traffic split is unchanged." and
+ * exits 1. The same kind as the strict-mode abort, a change made outside
+ * everyapp that a person confirms; {@link isTrafficSplitRefusal} tells it apart.
+ */
+const TRAFFIC_SPLIT = /replace the active traffic split|The active traffic split is unchanged/;
+
+/** A `strict_conflict` that is cf refusing to replace a traffic split. */
+export function isTrafficSplitRefusal(error: CfError): boolean {
+  return error.trafficSplitRefusal;
+}
 
 const KIND_RULES: Array<
   [CfErrorKind, (text: string, codes: number[]) => boolean]
@@ -172,7 +202,7 @@ export function abortedCfError(command: string, stderr: string): CfError | null 
       apiCodes: [],
       kind: "aborted",
     },
-    { exitCode: 0, stderr },
+    { exitCode: 0, stderr: "" },
   );
 }
 
@@ -185,10 +215,12 @@ export function parseCfOutput(stderr: string, stdout = ""): ParsedCfError {
   const apiCodes = [...message.matchAll(/\[(?:code: )?(\d{4,})\]/g)].map(
     (match) => Number(match[1]),
   );
-  const kind = STRICT_CONFLICT.test(`${stdout}\n${stderr}`)
-    ? "strict_conflict"
-    : (KIND_RULES.find(([, matches]) => matches(message, apiCodes))?.[0] ??
-      "unknown");
+  const printed = `${stdout}\n${stderr}`;
+  const kind =
+    STRICT_CONFLICT.test(printed) || TRAFFIC_SPLIT.test(printed)
+      ? "strict_conflict"
+      : (KIND_RULES.find(([, matches]) => matches(message, apiCodes))?.[0] ??
+        "unknown");
   return { message, apiCodes, kind };
 }
 
@@ -237,6 +269,8 @@ function lastLines(...outputs: string[]): string {
   return outputTail(...outputs).join("\n") || "cf failed without an error message";
 }
 
+const NETWORK_DROP = /fetch failed|Envelope Error|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|socket hang up|network/i;
+
 /**
  * Whether a failure is the network's (a Wi-Fi drop, a laptop that slept, a
  * reset connection), worth asking again, rather than an answer from
@@ -244,15 +278,26 @@ function lastLines(...outputs: string[]): string {
  * ("fetch failed Envelope Error").
  */
 export function isNetworkDrop(error: unknown): boolean {
-  const message =
-    error instanceof CfError
-      ? error.kind === "unknown"
-        ? error.message
-        : ""
-      : error instanceof TypeError
-        ? error.message
-        : "";
-  return /fetch failed|Envelope Error|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|socket hang up|network/i.test(
-    message,
-  );
+  if (error instanceof CfError) return error.networkDrop;
+  return error instanceof TypeError && NETWORK_DROP.test(error.message);
+}
+
+/**
+ * Whether Cloudflare answered with a refusal (a 4xx), so the call changed
+ * nothing. A 5xx, a timeout or a dropped connection doesn't say.
+ */
+export function isRefusal(error: unknown): boolean {
+  if (!(error instanceof CfError) || error.httpStatus === null) return false;
+  return error.httpStatus >= 400 && error.httpStatus < 500 && error.httpStatus !== 408;
+}
+
+/**
+ * Whether Cloudflare answered 10007 ("This Worker does not exist on your
+ * account"). Right after a brand-new Worker is uploaded, Cloudflare's
+ * follow-up endpoints (subdomain, schedules, deployments) can briefly answer
+ * 10007 while the new script propagates; narrower than `not_found` so a
+ * missing D1 database, KV namespace, Workflow or queue is never retried.
+ */
+export function isWorkerNotFound(error: unknown): boolean {
+  return error instanceof CfError && error.apiCodes.includes(10007);
 }

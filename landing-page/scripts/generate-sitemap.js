@@ -25,7 +25,9 @@ const DOC_EXTENSIONS = new Set([".md", ".mdx"]);
 const STATIC_PATHS = new Set([
   "/",
   "/privacy",
-  "/pricing",
+  "/explore",
+  "/explore/community",
+  "/explore/skills",
   "/openscribe",
   "/docs",
   "/docs/agent",

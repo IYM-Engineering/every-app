@@ -3,7 +3,7 @@ title: "Managing the workspace: the CLI and the MCP tools"
 description: Everything the Gateway's admin UI does (people, roles, groups, who opens which app, caps, usage, activity, audit log, tokens, AI connections) as everyapp_workspace_* tools, which the everyapp workspace commands are thin clients of, who may do what, and what neither ever returns.
 ---
 
-The admin UI (**Manage workspace** in the sidebar: Users, Groups, Apps, Tokens, Usage, Activity, Events, Sign-in, Providers; AI connections under **Your connections**) is one of three equal ways to run a workspace. The other two are the same tools:
+The Gateway’s **Settings** page is one of three equal ways to run a workspace. The other two are the same tools:
 
 | Surface | Who acts | Authority |
 |---|---|---|
@@ -30,7 +30,7 @@ Each app's provider calls (AI and API providers) are counted per UTC month and c
 
 Each command is one Gateway tool, run as you through the Gateway's admin API: its flags become the tool's arguments and the tool's answer is `done.data` under `--json`. `everyapp call <tool> [json]` runs any tool by name, apps' tools too; `everyapp call --list` lists what your credential may call.
 
-**As whom.** `EVERYAPP_TOKEN` (a personal access token; a read-only or one-app token sees what it would on `/mcp`), else the sign-in `everyapp login --gateway <url>` stored in `~/.config/everyapp/gateways.json`, else that sign-in now: the browser opens at the Gateway's consent page (under `--json` its URL is in a `gateway.signin` progress event and the run waits). Choose read & write and all apps there: a grant narrowed to some apps sees no workspace tool. `everyapp login --gateway <url> --sign-out` revokes and forgets it. **Which Gateway**: `--gateway <url>`, else `EVERYAPP_GATEWAY_URL`, else the one this machine signed in to (`GATEWAY_AMBIGUOUS` among several), else the one the Cloudflare login finds. A refusal is `GATEWAY_TOOL_ERROR` with the Gateway's code in `data.code`; a refused credential `GATEWAY_REFUSED`.
+**As whom.** `EVERYAPP_TOKEN` (a personal access token; a read-only or one-app token sees what it would on `/mcp`), else the sign-in `everyapp login --gateway <url>` stored in `~/.config/everyapp/gateways.json`, else that sign-in now: the browser opens at the Gateway's consent page (under `--json` its URL is in a `gateway.signin` progress event and the run waits). Choose read & write and all apps there: a grant narrowed to some apps sees no workspace tool. `everyapp logout --gateway <url>` revokes and forgets it. **Which Gateway**: `--gateway <url>`, else `EVERYAPP_GATEWAY_URL`, else the one this machine signed in to (`GATEWAY_AMBIGUOUS` among several), else the one the Cloudflare login finds. A refusal is `GATEWAY_TOOL_ERROR` with the Gateway's code in `data.code`; a refused credential `GATEWAY_REFUSED`.
 
 People are named by email or user id, apps by manifest id or row id, groups by name or `grp_` id. `--yes` skips the confirmation of `remove`, `group delete` and `composio off`.
 
@@ -57,17 +57,24 @@ People are named by email or user id, apps by manifest id or row id, groups by n
 | `workspace audit [--actor] [--type] [--since] [--limit] [--before]` | `everyapp_workspace_audit`: the audit log (90 days) |
 | `workspace tokens [--all]`, `workspace token revoke <id>` | `everyapp_my_tokens`, `everyapp_revoke_token`: your own, never a value |
 | `workspace connections`, `workspace connection revoke <id>` | `everyapp_my_connections`, `everyapp_revoke_connection`: your own |
+| `workspace app-permissions [app]`, `workspace app-permission revoke <id>` | `everyapp_my_app_permissions`, `everyapp_revoke_app_permission` browse and revoke your own permissions. Only the browser consent screen can grant access. |
 | `workspace linked-dev [on\|off\|show]` | `everyapp_workspace_linked_dev`; `show` reads `linkedDev` from `everyapp_workspace_show` |
 | `telemetry [on\|off\|show]` | `everyapp_workspace_telemetry`; `show` is `everyapp_workspace_telemetry_show`: whether this Gateway sends Every App its daily usage report, with the exact next report (`nextReport`). It is the person's choice: turn it off when they ask, never on without asking ([usage reports](/docs/telemetry)) |
 | `workspace composio [on\|off\|show] [--yes]` | `everyapp_workspace_composio`: whether people may use the accounts in their own Composio for OAuth providers the Gateway holds no client for; `show` reads `composio` from `everyapp_workspace_show`. Off deletes every link and every connection made through Composio ([setup/composio](/docs/agent/setup/composio)) |
 | `workspace invite-link <email\|id>` | none: a new link for a pending invitation, printed to hand over, written under the Cloudflare login (for a Gateway that sends no email) |
 | `workspace reset-link <email>` | none: the recovery link, a one-hour reset link printed to hand over, written under the Cloudflare login: the way back in for an owner who can't sign in |
 
-Nothing makes a personal access token but Manage workspace → Tokens.
+Nothing makes a personal access token but Settings → Access tokens.
+
+## App permissions
+
+`workspace app-permissions` starts with the apps that define permissions. Choose OpenMail to see the apps with access. Select Signals to inspect its Read and Write permissions. Selecting a permission prints a revoke command. Browsing changes nothing.
+
+For scripts, `workspace app-permissions openmail --json` returns the connected apps. Add `--for signals` to get the permissions and IDs for that connection. Results have up to 10 entries. While `data.nextAfter` has a value, repeat the same command with `--after <value>`.
 
 ## The MCP tools
 
-Owners and admins see the `everyapp_workspace_*` tools; members see none. A read-only connection sees the read tools only, and a credential narrowed to some apps sees none of them. Everyone gets their own: `everyapp_my_tokens`, `everyapp_revoke_token`, `everyapp_my_connections`, `everyapp_revoke_connection`. The full list is on [mcp](/docs/agent/mcp#workspace-tools).
+Owners and admins see the `everyapp_workspace_*` tools; members see none. A read-only connection sees the read tools only, and a credential narrowed to some apps sees none of them. Members can list and revoke their own tokens, AI connections and app permissions. The full list is on [mcp](/docs/agent/mcp#workspace-tools).
 
 Rules every tool holds:
 

@@ -1,6 +1,8 @@
 // A fake Scribe app + Every App Gateway on 127.0.0.1, for the sign-in and API tests. One origin
 // plays both: the app (`/.well-known/oauth-protected-resource`, `/api/v1/*`) and the Gateway
-// (`/gw` issuer: metadata, register, authorize, token, revoke).
+// (`/gw` issuer: metadata, register, authorize, token, revoke). It also stands in for the speech
+// model's server on this Mac (`/v1/audio/transcriptions`), which a recording checks before it
+// starts: `speech` is what to hand the helper.
 
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -31,6 +33,10 @@ export class FakeServer {
   /** Answer /api/v1 like Cloudflare Access would. */
   accessMode: "off" | "redirect" | "page401" = "off";
   upcomingStatus = 200;
+  /** What GET /sync answers: 200, or what a Scribe without the route says (404, 406). */
+  syncStatus = 200;
+  /** What /calendar/upcoming answers with `upcomingStatus` (default: a bare error). */
+  upcomingBody: unknown = { error: "google_not_connected" };
 
   // State
   clients = new Set<string>();
@@ -64,6 +70,11 @@ export class FakeServer {
   async stop(): Promise<void> {
     this.server.closeAllConnections();
     await new Promise<void>((r) => this.server.close(() => r()));
+  }
+
+  /** A recording's `transcription`: this server, standing in for the speech model on this Mac. */
+  get speech(): { baseUrl: string; model: string } {
+    return { baseUrl: `${this.origin}/v1`, model: "fake-speech-model" };
   }
 
   issueAccess(): string {
@@ -104,6 +115,7 @@ export class FakeServer {
   private route(req: IncomingMessage, res: ServerResponse, url: URL, body: string) {
     const p = url.pathname;
     const form = new URLSearchParams(body);
+    if (p === "/v1/audio/transcriptions") return this.json(res, 200, { text: "" });
     if (p === "/.well-known/oauth-protected-resource") {
       return this.json(res, 200, { resource: this.resourceOverride ?? this.origin, authorization_servers: [this.issuer] });
     }
@@ -181,7 +193,7 @@ export class FakeServer {
       return this.json(res, 200, { user: { id: 7, email: "ben@example.com", orgName: "Every" }, google: { connected: true } });
     }
     if (p === "/calendar/upcoming") {
-      if (this.upcomingStatus !== 200) return this.json(res, this.upcomingStatus, { error: "google_not_connected" });
+      if (this.upcomingStatus !== 200) return this.json(res, this.upcomingStatus, this.upcomingBody);
       return this.json(res, 200, { events: this.events, connected: true });
     }
     if (p === "/meetings" && req.method === "POST") {
@@ -189,6 +201,14 @@ export class FakeServer {
       const meeting = { id: `m${++this.n}`, title: b.title, status: "recording", visibility: "private", startsAt: b.startsAt ?? new Date().toISOString(), calendarEventId: b.calendarEventId };
       this.meetings.push(meeting);
       return this.json(res, 201, { meeting });
+    }
+    if (p === "/sync" && req.method === "GET") {
+      if (this.syncStatus !== 200) {
+        res.writeHead(this.syncStatus, { "content-type": "text/html" });
+        return void res.end("<h1>No such page</h1>");
+      }
+      if (url.searchParams.get("have") === "v1") return this.json(res, 200, { version: "v1", unchanged: true });
+      return this.json(res, 200, { version: "v1", viewer: { id: "7" }, meetings: [], folders: [], templates: [], settings: { defaultTemplateId: "general" } });
     }
     if (p === "/meetings" && req.method === "GET") return this.json(res, 200, { meetings: this.meetings });
     if (m) {

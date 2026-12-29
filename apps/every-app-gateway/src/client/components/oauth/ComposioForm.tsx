@@ -1,10 +1,9 @@
 import { useId, useState, type ReactNode } from "react";
-import { ExternalLink } from "lucide-react";
+import { ArrowSquareOutIcon as ExternalLink } from "@phosphor-icons/react";
 import { COMPOSIO_IS } from "@every-app/sdk/internal";
 import { COMPOSIO_FIELDS, ComposioPageStep } from "@/schemas/composio";
 import type { ComposioPageContext } from "@/server/composio/connect";
 import { AppIcon } from "@/client/components/AppIcon";
-import { BrandMark } from "@/client/components/BrandLink";
 import { ProviderIcon } from "@/client/components/ProviderIcon";
 import { Button, buttonVariants } from "@/client/components/ui/button";
 import {
@@ -19,6 +18,7 @@ import { namesText } from "@/client/lib/oauthProviders";
 import {
   ComposioAllowsNote,
   ConsentBox,
+  ConsentBrand,
   ConsentCard,
   ConsentHeader,
   ConsentRow,
@@ -94,7 +94,7 @@ function StepCard({
 }) {
   return (
     <ConsentCard>
-      <BrandMark className="justify-center" />
+      <ConsentBrand />
 
       <ConsentHeader
         from={<AppIcon app={context.app} />}

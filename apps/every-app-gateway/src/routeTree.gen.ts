@@ -25,13 +25,16 @@ import { Route as AppConnectionsRouteImport } from './routes/_app/connections'
 import { Route as AppDirectoryRouteImport } from './routes/_app/directory'
 import { Route as AppOrganizationsRouteImport } from './routes/_app/organizations'
 import { Route as OauthAppAccessRouteImport } from './routes/oauth/app-access'
+import { Route as OauthAppToolsRouteImport } from './routes/oauth/app-tools'
 import { Route as OauthComposioRouteImport } from './routes/oauth/composio'
 import { Route as OauthConsentRouteImport } from './routes/oauth/consent'
 import { Route as AppAdminIndexRouteImport } from './routes/_app/admin/index'
 import { Route as AppAdminActivityRouteImport } from './routes/_app/admin/activity'
 import { Route as AppAdminAppsRouteImport } from './routes/_app/admin/apps'
 import { Route as AppAdminEventsRouteImport } from './routes/_app/admin/events'
+import { Route as AppAdminGeneralRouteImport } from './routes/_app/admin/general'
 import { Route as AppAdminGroupsRouteImport } from './routes/_app/admin/groups'
+import { Route as AppAdminMemberAccountsRouteImport } from './routes/_app/admin/member-accounts'
 import { Route as AppAdminProvidersRouteImport } from './routes/_app/admin/providers'
 import { Route as AppAdminSignInRouteImport } from './routes/_app/admin/sign-in'
 import { Route as AppAdminTokensRouteImport } from './routes/_app/admin/tokens'
@@ -41,6 +44,7 @@ import { Route as AppAdminUsersRouteImport } from './routes/_app/admin/users'
 import { Route as AppConnectionsIndexRouteImport } from './routes/_app/connections/index'
 import { Route as AppConnectionsAccountsRouteImport } from './routes/_app/connections/accounts'
 import { Route as AppConnectionsAgentsRouteImport } from './routes/_app/connections/agents'
+import { Route as AppConnectionsDevicesRouteImport } from './routes/_app/connections/devices'
 import { Route as AppSettingsAccountsRouteImport } from './routes/_app/settings/accounts'
 import { Route as AppSettingsConnectionsRouteImport } from './routes/_app/settings/connections'
 import { Route as ApiAuthSplatRouteImport } from './routes/api/auth/$'
@@ -130,6 +134,11 @@ const OauthAppAccessRoute = OauthAppAccessRouteImport.update({
   path: '/oauth/app-access',
   getParentRoute: () => rootRouteImport,
 } as any)
+const OauthAppToolsRoute = OauthAppToolsRouteImport.update({
+  id: '/oauth/app-tools',
+  path: '/oauth/app-tools',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const OauthComposioRoute = OauthComposioRouteImport.update({
   id: '/oauth/composio',
   path: '/oauth/composio',
@@ -160,9 +169,19 @@ const AppAdminEventsRoute = AppAdminEventsRouteImport.update({
   path: '/events',
   getParentRoute: () => AppAdminRoute,
 } as any)
+const AppAdminGeneralRoute = AppAdminGeneralRouteImport.update({
+  id: '/general',
+  path: '/general',
+  getParentRoute: () => AppAdminRoute,
+} as any)
 const AppAdminGroupsRoute = AppAdminGroupsRouteImport.update({
   id: '/groups',
   path: '/groups',
+  getParentRoute: () => AppAdminRoute,
+} as any)
+const AppAdminMemberAccountsRoute = AppAdminMemberAccountsRouteImport.update({
+  id: '/member-accounts',
+  path: '/member-accounts',
   getParentRoute: () => AppAdminRoute,
 } as any)
 const AppAdminProvidersRoute = AppAdminProvidersRouteImport.update({
@@ -208,6 +227,11 @@ const AppConnectionsAccountsRoute = AppConnectionsAccountsRouteImport.update({
 const AppConnectionsAgentsRoute = AppConnectionsAgentsRouteImport.update({
   id: '/agents',
   path: '/agents',
+  getParentRoute: () => AppConnectionsRoute,
+} as any)
+const AppConnectionsDevicesRoute = AppConnectionsDevicesRouteImport.update({
+  id: '/devices',
+  path: '/devices',
   getParentRoute: () => AppConnectionsRoute,
 } as any)
 const AppSettingsAccountsRoute = AppSettingsAccountsRouteImport.update({
@@ -273,12 +297,15 @@ export interface FileRoutesByFullPath {
   '/directory': typeof AppDirectoryRoute
   '/organizations': typeof AppOrganizationsRoute
   '/oauth/app-access': typeof OauthAppAccessRoute
+  '/oauth/app-tools': typeof OauthAppToolsRoute
   '/oauth/composio': typeof OauthComposioRoute
   '/oauth/consent': typeof OauthConsentRoute
   '/admin/activity': typeof AppAdminActivityRoute
   '/admin/apps': typeof AppAdminAppsRoute
   '/admin/events': typeof AppAdminEventsRoute
+  '/admin/general': typeof AppAdminGeneralRoute
   '/admin/groups': typeof AppAdminGroupsRoute
+  '/admin/member-accounts': typeof AppAdminMemberAccountsRoute
   '/admin/providers': typeof AppAdminProvidersRoute
   '/admin/sign-in': typeof AppAdminSignInRoute
   '/admin/tokens': typeof AppAdminTokensRoute
@@ -287,6 +314,7 @@ export interface FileRoutesByFullPath {
   '/admin/users': typeof AppAdminUsersRoute
   '/connections/accounts': typeof AppConnectionsAccountsRoute
   '/connections/agents': typeof AppConnectionsAgentsRoute
+  '/connections/devices': typeof AppConnectionsDevicesRoute
   '/settings/accounts': typeof AppSettingsAccountsRoute
   '/settings/connections': typeof AppSettingsConnectionsRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
@@ -312,13 +340,16 @@ export interface FileRoutesByTo {
   '/directory': typeof AppDirectoryRoute
   '/organizations': typeof AppOrganizationsRoute
   '/oauth/app-access': typeof OauthAppAccessRoute
+  '/oauth/app-tools': typeof OauthAppToolsRoute
   '/oauth/composio': typeof OauthComposioRoute
   '/oauth/consent': typeof OauthConsentRoute
   '/': typeof AppIndexRoute
   '/admin/activity': typeof AppAdminActivityRoute
   '/admin/apps': typeof AppAdminAppsRoute
   '/admin/events': typeof AppAdminEventsRoute
+  '/admin/general': typeof AppAdminGeneralRoute
   '/admin/groups': typeof AppAdminGroupsRoute
+  '/admin/member-accounts': typeof AppAdminMemberAccountsRoute
   '/admin/providers': typeof AppAdminProvidersRoute
   '/admin/sign-in': typeof AppAdminSignInRoute
   '/admin/tokens': typeof AppAdminTokensRoute
@@ -327,6 +358,7 @@ export interface FileRoutesByTo {
   '/admin/users': typeof AppAdminUsersRoute
   '/connections/accounts': typeof AppConnectionsAccountsRoute
   '/connections/agents': typeof AppConnectionsAgentsRoute
+  '/connections/devices': typeof AppConnectionsDevicesRoute
   '/settings/accounts': typeof AppSettingsAccountsRoute
   '/settings/connections': typeof AppSettingsConnectionsRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
@@ -356,13 +388,16 @@ export interface FileRoutesById {
   '/_app/directory': typeof AppDirectoryRoute
   '/_app/organizations': typeof AppOrganizationsRoute
   '/oauth/app-access': typeof OauthAppAccessRoute
+  '/oauth/app-tools': typeof OauthAppToolsRoute
   '/oauth/composio': typeof OauthComposioRoute
   '/oauth/consent': typeof OauthConsentRoute
   '/_app/': typeof AppIndexRoute
   '/_app/admin/activity': typeof AppAdminActivityRoute
   '/_app/admin/apps': typeof AppAdminAppsRoute
   '/_app/admin/events': typeof AppAdminEventsRoute
+  '/_app/admin/general': typeof AppAdminGeneralRoute
   '/_app/admin/groups': typeof AppAdminGroupsRoute
+  '/_app/admin/member-accounts': typeof AppAdminMemberAccountsRoute
   '/_app/admin/providers': typeof AppAdminProvidersRoute
   '/_app/admin/sign-in': typeof AppAdminSignInRoute
   '/_app/admin/tokens': typeof AppAdminTokensRoute
@@ -371,6 +406,7 @@ export interface FileRoutesById {
   '/_app/admin/users': typeof AppAdminUsersRoute
   '/_app/connections/accounts': typeof AppConnectionsAccountsRoute
   '/_app/connections/agents': typeof AppConnectionsAgentsRoute
+  '/_app/connections/devices': typeof AppConnectionsDevicesRoute
   '/_app/settings/accounts': typeof AppSettingsAccountsRoute
   '/_app/settings/connections': typeof AppSettingsConnectionsRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
@@ -401,12 +437,15 @@ export interface FileRouteTypes {
     | '/directory'
     | '/organizations'
     | '/oauth/app-access'
+    | '/oauth/app-tools'
     | '/oauth/composio'
     | '/oauth/consent'
     | '/admin/activity'
     | '/admin/apps'
     | '/admin/events'
+    | '/admin/general'
     | '/admin/groups'
+    | '/admin/member-accounts'
     | '/admin/providers'
     | '/admin/sign-in'
     | '/admin/tokens'
@@ -415,6 +454,7 @@ export interface FileRouteTypes {
     | '/admin/users'
     | '/connections/accounts'
     | '/connections/agents'
+    | '/connections/devices'
     | '/settings/accounts'
     | '/settings/connections'
     | '/api/auth/$'
@@ -440,13 +480,16 @@ export interface FileRouteTypes {
     | '/directory'
     | '/organizations'
     | '/oauth/app-access'
+    | '/oauth/app-tools'
     | '/oauth/composio'
     | '/oauth/consent'
     | '/'
     | '/admin/activity'
     | '/admin/apps'
     | '/admin/events'
+    | '/admin/general'
     | '/admin/groups'
+    | '/admin/member-accounts'
     | '/admin/providers'
     | '/admin/sign-in'
     | '/admin/tokens'
@@ -455,6 +498,7 @@ export interface FileRouteTypes {
     | '/admin/users'
     | '/connections/accounts'
     | '/connections/agents'
+    | '/connections/devices'
     | '/settings/accounts'
     | '/settings/connections'
     | '/api/auth/$'
@@ -483,13 +527,16 @@ export interface FileRouteTypes {
     | '/_app/directory'
     | '/_app/organizations'
     | '/oauth/app-access'
+    | '/oauth/app-tools'
     | '/oauth/composio'
     | '/oauth/consent'
     | '/_app/'
     | '/_app/admin/activity'
     | '/_app/admin/apps'
     | '/_app/admin/events'
+    | '/_app/admin/general'
     | '/_app/admin/groups'
+    | '/_app/admin/member-accounts'
     | '/_app/admin/providers'
     | '/_app/admin/sign-in'
     | '/_app/admin/tokens'
@@ -498,6 +545,7 @@ export interface FileRouteTypes {
     | '/_app/admin/users'
     | '/_app/connections/accounts'
     | '/_app/connections/agents'
+    | '/_app/connections/devices'
     | '/_app/settings/accounts'
     | '/_app/settings/connections'
     | '/api/auth/$'
@@ -523,6 +571,7 @@ export interface RootRouteChildren {
   SignUpRoute: typeof SignUpRoute
   VerifyEmailRoute: typeof VerifyEmailRoute
   OauthAppAccessRoute: typeof OauthAppAccessRoute
+  OauthAppToolsRoute: typeof OauthAppToolsRoute
   OauthComposioRoute: typeof OauthComposioRoute
   OauthConsentRoute: typeof OauthConsentRoute
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
@@ -647,6 +696,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OauthAppAccessRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/oauth/app-tools': {
+      id: '/oauth/app-tools'
+      path: '/oauth/app-tools'
+      fullPath: '/oauth/app-tools'
+      preLoaderRoute: typeof OauthAppToolsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/oauth/composio': {
       id: '/oauth/composio'
       path: '/oauth/composio'
@@ -689,11 +745,25 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppAdminEventsRouteImport
       parentRoute: typeof AppAdminRoute
     }
+    '/_app/admin/general': {
+      id: '/_app/admin/general'
+      path: '/general'
+      fullPath: '/admin/general'
+      preLoaderRoute: typeof AppAdminGeneralRouteImport
+      parentRoute: typeof AppAdminRoute
+    }
     '/_app/admin/groups': {
       id: '/_app/admin/groups'
       path: '/groups'
       fullPath: '/admin/groups'
       preLoaderRoute: typeof AppAdminGroupsRouteImport
+      parentRoute: typeof AppAdminRoute
+    }
+    '/_app/admin/member-accounts': {
+      id: '/_app/admin/member-accounts'
+      path: '/member-accounts'
+      fullPath: '/admin/member-accounts'
+      preLoaderRoute: typeof AppAdminMemberAccountsRouteImport
       parentRoute: typeof AppAdminRoute
     }
     '/_app/admin/providers': {
@@ -757,6 +827,13 @@ declare module '@tanstack/react-router' {
       path: '/agents'
       fullPath: '/connections/agents'
       preLoaderRoute: typeof AppConnectionsAgentsRouteImport
+      parentRoute: typeof AppConnectionsRoute
+    }
+    '/_app/connections/devices': {
+      id: '/_app/connections/devices'
+      path: '/devices'
+      fullPath: '/connections/devices'
+      preLoaderRoute: typeof AppConnectionsDevicesRouteImport
       parentRoute: typeof AppConnectionsRoute
     }
     '/_app/settings/accounts': {
@@ -829,7 +906,9 @@ interface AppAdminRouteChildren {
   AppAdminActivityRoute: typeof AppAdminActivityRoute
   AppAdminAppsRoute: typeof AppAdminAppsRoute
   AppAdminEventsRoute: typeof AppAdminEventsRoute
+  AppAdminGeneralRoute: typeof AppAdminGeneralRoute
   AppAdminGroupsRoute: typeof AppAdminGroupsRoute
+  AppAdminMemberAccountsRoute: typeof AppAdminMemberAccountsRoute
   AppAdminProvidersRoute: typeof AppAdminProvidersRoute
   AppAdminSignInRoute: typeof AppAdminSignInRoute
   AppAdminTokensRoute: typeof AppAdminTokensRoute
@@ -843,7 +922,9 @@ const AppAdminRouteChildren: AppAdminRouteChildren = {
   AppAdminActivityRoute: AppAdminActivityRoute,
   AppAdminAppsRoute: AppAdminAppsRoute,
   AppAdminEventsRoute: AppAdminEventsRoute,
+  AppAdminGeneralRoute: AppAdminGeneralRoute,
   AppAdminGroupsRoute: AppAdminGroupsRoute,
+  AppAdminMemberAccountsRoute: AppAdminMemberAccountsRoute,
   AppAdminProvidersRoute: AppAdminProvidersRoute,
   AppAdminSignInRoute: AppAdminSignInRoute,
   AppAdminTokensRoute: AppAdminTokensRoute,
@@ -860,12 +941,14 @@ const AppAdminRouteWithChildren = AppAdminRoute._addFileChildren(
 interface AppConnectionsRouteChildren {
   AppConnectionsAccountsRoute: typeof AppConnectionsAccountsRoute
   AppConnectionsAgentsRoute: typeof AppConnectionsAgentsRoute
+  AppConnectionsDevicesRoute: typeof AppConnectionsDevicesRoute
   AppConnectionsIndexRoute: typeof AppConnectionsIndexRoute
 }
 
 const AppConnectionsRouteChildren: AppConnectionsRouteChildren = {
   AppConnectionsAccountsRoute: AppConnectionsAccountsRoute,
   AppConnectionsAgentsRoute: AppConnectionsAgentsRoute,
+  AppConnectionsDevicesRoute: AppConnectionsDevicesRoute,
   AppConnectionsIndexRoute: AppConnectionsIndexRoute,
 }
 
@@ -918,6 +1001,7 @@ const rootRouteChildren: RootRouteChildren = {
   SignUpRoute: SignUpRoute,
   VerifyEmailRoute: VerifyEmailRoute,
   OauthAppAccessRoute: OauthAppAccessRoute,
+  OauthAppToolsRoute: OauthAppToolsRoute,
   OauthComposioRoute: OauthComposioRoute,
   OauthConsentRoute: OauthConsentRoute,
   ApiAuthSplatRoute: ApiAuthSplatRoute,

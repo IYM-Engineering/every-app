@@ -2,9 +2,6 @@
 
 import type { RecordingSnapshot } from "@shared/ipc";
 
-/** The wording for a `fallback_backlog` warning; the helper's own message goes in the tooltip. */
-export const SLOW_CONNECTION = "Connection is slow, some audio may be skipped.";
-
 /**
  * A stop while the recording was still starting: main goes back to idle without an error and
  * without the recording ever having started (no `startedAt`).
@@ -43,6 +40,22 @@ export function recordingElapsedMs(rec: RecordingSnapshot | undefined, nowMs: nu
   const start = Date.parse(rec.startedAt);
   const end = rec.stoppingSince ? Date.parse(rec.stoppingSince) : nowMs;
   return Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, end - start) : 0;
+}
+
+/**
+ * The same, for the timer to follow: whole seconds, so it only changes when the clock on screen
+ * does, looked at once a second while the recording runs.
+ */
+export function recordingElapsedSource(rec: RecordingSnapshot | undefined): { get: () => number; subscribe: (listener: () => void) => () => void } {
+  const ticking = !!rec && rec.state !== "idle" && !!rec.startedAt && !rec.stoppingSince;
+  return {
+    get: () => Math.floor(recordingElapsedMs(rec, Date.now()) / 1000) * 1000,
+    subscribe(listener) {
+      if (!ticking) return () => {};
+      const timer = setInterval(listener, 1000);
+      return () => clearInterval(timer);
+    },
+  };
 }
 
 /** "/meetings/<id>" for the recording meeting: its own page draws the recorder bar and the transcript. */

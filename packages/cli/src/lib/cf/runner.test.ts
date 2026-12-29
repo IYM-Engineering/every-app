@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
+import { createHumanSink, createNdjsonSink } from "@/lib/output/events";
+import { reportFailure } from "@/lib/output/report";
 import { resolveCfBinary } from "./bin";
 import { CfError, CfOutputError, CfTimeoutError } from "./errors";
 import { makeCfTempDir } from "./privateDir";
@@ -50,6 +52,7 @@ switch (scenario) {
       accountId: process.env.CLOUDFLARE_ACCOUNT_ID ?? null,
       extra: process.env.EXTRA ?? null,
       nodeOptions: process.env.NODE_OPTIONS ?? null,
+      compileCache: process.env.NODE_COMPILE_CACHE ?? null,
     }));
     break;
   case "stdin": {
@@ -92,6 +95,24 @@ switch (scenario) {
     // A destructive command without --force, run without a terminal.
     process.stderr.write("? This permanently deletes the D1 database. Continue?\n  (non-interactive; pass --force to confirm)\nAborted.\n");
     break;
+  case "refused": {
+    const body = JSON.parse(rest[0]);
+    process.stdout.write(JSON.stringify(body));
+    process.stderr.write("┌ APIError\n│ [10034] Refused " + body.secrets.ANY_NAME.text +
+      "\n│ Authorization: Bearer from-a-credential-file\n│ " + process.env.CLOUDFLARE_API_TOKEN + "\n└\n");
+    process.exitCode = 1;
+    break;
+  }
+  case "diagnostic":
+    process.stderr.write(process.env.CF_API_TOKEN.slice(0, 5));
+    setTimeout(() => {
+      process.stderr.write(process.env.CF_API_TOKEN.slice(5) + " upload failed\n");
+      if (rest[0] === "hang") {
+        process.stderr.write("┌ Error\n│ " + process.env.CF_API_TOKEN.slice(0, 7) + "\n│ lo");
+        forever();
+      } else process.exitCode = 1;
+    }, 20);
+    break;
   case "fail":
     process.stderr.write("\n┌ Error\n│ Expected a D1 database ID, but received <database>=\"DB\".\n└\n");
     process.exit(1);
@@ -109,6 +130,14 @@ switch (scenario) {
     const stat = fs.statSync(file);
     process.stdout.write(JSON.stringify({ file, content: fs.readFileSync(file, "utf-8"), mode: stat.mode & 0o777 }));
     if (rest[1] === "fail") process.exit(1);
+    break;
+  }
+  case "echo-args": {
+    // What cf reads (process.argv) and what the process list shows.
+    const cmdline = fs.existsSync("/proc/self/cmdline")
+      ? fs.readFileSync("/proc/self/cmdline", "utf8").split("\0").filter(Boolean)
+      : null;
+    process.stdout.write(JSON.stringify({ argv: rest, cmdline }));
     break;
   }
   case "serve":
@@ -392,6 +421,52 @@ describe("createCfRunner", () => {
     });
   });
 
+  it("keeps echoed request and login credentials out of errors, including JSON data and verbose output", async () => {
+    const cf = createCfRunner(options);
+    const error = await cf.run({
+      plane: "account", mode: "json",
+      args: (files) => ["refused", `@${files["secrets.json"]}`],
+      files: { "secrets.json": { secrets: { ANY_NAME: { text: 'private"first\nprivate-last' } } } },
+      env: { CLOUDFLARE_API_TOKEN: "private-login" },
+    }).catch((caught: unknown) => caught);
+    expect(error).toMatchObject({ kind: "email_unverified", apiCodes: [10034] });
+    let output = "";
+    const write = (line: string) => { output += line; };
+    reportFailure(createNdjsonSink(write), error);
+    expect(JSON.parse(output)).toMatchObject({
+      code: "CF_EMAIL_UNVERIFIED", data: { cloudflare: expect.stringContaining("[10034] Refused") },
+    });
+    reportFailure(createHumanSink({ write, writeProblem: write, verbose: true }), error);
+    expect(output + JSON.stringify(error) + (error as Error).stack).not.toMatch(/private-(?:login|last)|private"first|from-a-credential-file/);
+  });
+
+  it.each(["fail", "hang"])("redacts across chunks in streamed output and the %s diagnostic", async (scenario) => {
+    const cf = createCfRunner({ ...options, env: { ...process.env, CF_API_TOKEN: "private-login" } });
+    let streamed = "";
+    const error = await cf.run({
+      plane: "account", mode: "text", args: ["diagnostic", scenario], timeoutMs: 1000,
+      onOutput: (chunk) => { streamed += chunk; },
+    }).catch((caught: unknown) => caught);
+    expect(streamed).toContain("upload failed");
+    expect((error as Error).message).toContain("upload failed");
+    expect(error).toBeInstanceOf(scenario === "hang" ? CfTimeoutError : CfError);
+    expect(streamed + JSON.stringify(error) + (error as Error).message).not.toContain("private");
+  });
+
+  it("omits argument values and response data from schema diagnostics", async () => {
+    const cf = createCfRunner(options);
+    const schema = z.object({
+      extra: z.string().superRefine((value, ctx) => ctx.addIssue({ code: "custom", message: value })),
+    });
+    const error = await runCfJson(cf, {
+      args: ["env", "--sql", "private-query"],
+      plane: "account",
+      env: { EXTRA: "private-result" },
+    }, schema).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(CfOutputError);
+    expect((error as Error).message).not.toContain("private");
+  });
+
   it("classifies the strict-mode abort cf prints on stdout", async () => {
     const cf = createCfRunner(options);
     await expect(
@@ -425,7 +500,7 @@ describe("createCfRunner", () => {
     const output = (await runCfJson(
       cf,
       {
-        args: (files) => ["read-file", `@${files["body.json"]}`],
+        args: (files) => ["read-file", files["body.json"]!],
         plane: "account",
         files: { "body.json": { sql: "SELECT 1" } },
       },
@@ -449,6 +524,31 @@ describe("createCfRunner", () => {
       }),
     ).rejects.toBeInstanceOf(CfError);
     await expect(fs.access(failedFile)).rejects.toThrow();
+  });
+
+  it("hands cf a file's contents for its @file flag value, never on the command line", async () => {
+    // cf 1.0 reads --body as inline JSON only; secrets must stay off argv.
+    const cf = createCfRunner(options);
+    let file = "";
+    const output = (await runCfJson(
+      cf,
+      {
+        args: (files) => {
+          file = files["body.json"]!;
+          return ["echo-args", "--body", `@${file}`, "--name", "@not-a-file"];
+        },
+        plane: "account",
+        files: { "body.json": { secret: "s3cret" } },
+      },
+      anyJson,
+    )) as { argv: string[]; cmdline: string[] | null };
+
+    expect(output.argv).toEqual(["--body", JSON.stringify({ secret: "s3cret" }), "--name", "@not-a-file"]);
+    if (output.cmdline) {
+      expect(output.cmdline).toContain(`@${file}`);
+      expect(output.cmdline.join(" ")).not.toContain("s3cret");
+    }
+    await expect(fs.access(file)).rejects.toThrow();
   });
 
   it("never lets cf find a cloudflare.config.ts planted in the shared temp directory", async () => {
@@ -529,6 +629,19 @@ describe("createCfRunner", () => {
       vi.unstubAllEnvs();
       await fs.rm(sharedTmp, { recursive: true, force: true });
     }
+  });
+
+  it("keeps cf's compiled code between runs for account calls only, where the person says if they do", async () => {
+    const cacheOf = async (call: { plane: "account" | "project"; cwd?: string }, env: NodeJS.ProcessEnv) => {
+      const cf = createCfRunner({ ...options, env });
+      return ((await runCfJson(cf, { args: ["env"], ...call }, anyJson)) as Record<string, string | null>)["compileCache"];
+    };
+    const env = { ...process.env, NODE_COMPILE_CACHE: undefined };
+    const ours = path.join(os.homedir(), ".everyapp", "cf", "compile-cache");
+    expect(await cacheOf({ plane: "account" }, env)).toBe(ours);
+    expect((await fs.stat(ours)).mode & 0o777).toBe(0o700);
+    expect(await cacheOf({ plane: "project", cwd: dir }, env)).toBeNull();
+    expect(await cacheOf({ plane: "account" }, { ...env, NODE_COMPILE_CACHE: dir })).toBe(dir);
   });
 
   it("starts a long-running process in its own group and stops it", async () => {

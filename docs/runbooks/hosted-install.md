@@ -288,8 +288,9 @@ sender.
 
 - `NO_RELEASE`: the repository's latest GitHub release has no
   `everyapp-release.tar.gz` (or it has no releases, or it is private: the
-  Gateway sends no credentials). Clone it and deploy with a deploy key as
-  above.
+  Gateway sends no credentials). Ask the maintainer to attach the
+  `everyapp-release.tar.gz` that `everyapp release` builds to that release:
+  the latest one for a repository URL, the named tag for a tag URL.
 - `RELEASE_CORRUPT`, `RELEASE_INVALID`, `RELEASE_UNSUPPORTED`: the asset
   isn't an app release this Gateway reads (a file doesn't match the
   SHA-256, a link or a path outside the archive, a Gateway release, a Build
@@ -323,8 +324,8 @@ self-hosted Gateway has the same installer, on by default once
   30 seconds its members get 403 everywhere, and `'active'` restores it:
 
   ```sh
-  npx cf@1.0.0-beta.14 d1 list --name every-app-gateway   # its id
-  npx cf@1.0.0-beta.14 d1 query <id> \
+  npx cf@1.0.0 d1 list --name every-app-gateway   # its id
+  npx cf@1.0.0 d1 query <id> \
     --sql "UPDATE organizations SET status = 'suspended' WHERE slug = 'acme'"
   ```
 - An owner link that answers `SETUP_UNAVAILABLE` means the Worker's

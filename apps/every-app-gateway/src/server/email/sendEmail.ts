@@ -29,6 +29,7 @@ export type SendEmailOptions = {
   /** Absent: replies go to the sender. */
   replyTo?: EmailAddressInput;
   headers?: Record<string, string>;
+  resolveMessageId?: boolean;
   /** Base64 content, which every provider takes as is. */
   attachments?: readonly CheckedEmailAttachment[];
 };
@@ -147,11 +148,13 @@ async function spendMailBudget(
   );
   const { perAddress, perGateway } = platformPolicy(env).mailDaily[kind];
 
-  let counts: Map<string, number>;
+  let exhausted: "address" | "gateway" | null;
   try {
-    counts = await RateLimitCounterRepository.read(
-      [gatewayKey, ...addressKeys],
-      now,
+    exhausted = await RateLimitCounterRepository.reserveDaily(
+      gatewayKey,
+      addressKeys,
+      { perGateway, perAddress },
+      dayEnds,
     );
   } catch (error) {
     throw new EmailDeliveryError(
@@ -160,12 +163,6 @@ async function spendMailBudget(
       { cause: error },
     );
   }
-  const exhausted =
-    (counts.get(gatewayKey) ?? 0) + addressKeys.length > perGateway
-      ? "gateway"
-      : addressKeys.some((key) => (counts.get(key) ?? 0) >= perAddress)
-        ? "address"
-        : null;
   if (exhausted) {
     throw new EmailDeliveryError(
       "EMAIL_BUDGET_EXHAUSTED",
@@ -175,19 +172,6 @@ async function spendMailBudget(
           ? `This address has been sent all the ${kind} emails it may get today. Try again tomorrow.`
           : `A recipient has been sent all the ${kind} emails they may get today, so nothing was sent. Try again tomorrow.`,
       { retryAt: dayEnds },
-    );
-  }
-  try {
-    // The gateway's count goes up once for each recipient.
-    await RateLimitCounterRepository.increment(
-      [...addressKeys.map(() => gatewayKey), ...addressKeys],
-      dayEnds,
-    );
-  } catch (error) {
-    throw new EmailDeliveryError(
-      "EMAIL_BUDGET_UNAVAILABLE",
-      "The gateway couldn't record its email budget, so nothing was sent.",
-      { cause: error },
     );
   }
 }
@@ -223,6 +207,7 @@ export async function sendEmail(
       ...(options.html ? { html: options.html } : {}),
       ...(options.replyTo ? { replyTo: options.replyTo } : {}),
       ...(options.headers ? { headers: options.headers } : {}),
+      ...(options.resolveMessageId ? { resolveMessageId: true } : {}),
       ...(options.attachments ? { attachments: options.attachments } : {}),
     });
   } catch (error) {

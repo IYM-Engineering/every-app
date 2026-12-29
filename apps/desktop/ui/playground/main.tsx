@@ -18,7 +18,10 @@ function params() {
   const p = new URLSearchParams(window.location.search);
   return {
     scene: p.get("scene") ?? scenes[0]!.id,
-    theme: (p.get("theme") === "dark" ? "dark" : "light") as Theme,
+    // No theme in the address follows the system, so the design-pass scripts' themes apply.
+    theme: (p.get("theme") === "dark" || (!p.has("theme") && matchMedia("(prefers-color-scheme: dark)").matches)
+      ? "dark"
+      : "light") as Theme,
     bare: p.has("bare"),
     size: Number(p.get("size") ?? 0),
   };
@@ -182,6 +185,12 @@ function Playground() {
 // The screenshot script reads the scene list from here.
 (window as unknown as { __DESKTOP_SCENES__: string[] }).__DESKTOP_SCENES__ =
   scenes.map((s) => s.id);
+
+// The app's fonts are on disk and there at first paint. Here they arrive over HTTP after it, and
+// the swap moves every screen (rows wrap differently), which the design check then measures as a
+// layout shift. So draw once the fonts are in, or after a second without them.
+const fonts = ["400", "500", "600", "700"].map((weight) => document.fonts.load(`${weight} 1em "Instrument Sans"`));
+await Promise.race([Promise.all(fonts), new Promise((done) => setTimeout(done, 1000))]).catch(() => {});
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

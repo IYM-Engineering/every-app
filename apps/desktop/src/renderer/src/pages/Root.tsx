@@ -1,9 +1,15 @@
-// The window: sign-in and first-run permissions until they're done, then the app frame around
-// the routed page, with "Enjoy Every App" over it while the window is out of sight (splash.ts).
+// The window: first-run permissions (and, when a Gateway must come first, its sign-in) until
+// they're done, then the app frame around the routed page, with "Enjoy Every App" over it while
+// the window is out of sight (splash.ts). With no Gateway the app uses the library on this Mac,
+// and "Connect a Gateway" is a page opened over it (gateway.ts).
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { confirmSpeech, DICTATION_CARD_KEY, dictationSetupProps, speechModelProps, useAccessibility } from "../dictation-setup";
+import { useLocalModels } from "../local-models";
+import { useDeviceSettings } from "../device-settings";
+import { DictationBar } from "../DictationBar";
 import { Outlet, useNavigate, useRouter, useRouterState } from "@tanstack/react-router";
-import { ArrowLeft } from "lucide-react";
+import { ArrowLeftIcon } from "@phosphor-icons/react";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import type { AppSnapshot, Located } from "@shared/ipc";
 import type { NavTarget, PermissionKind, SetupCommandId, Space } from "@every-app/desktop-ui";
@@ -14,19 +20,24 @@ import { useRecordingElapsed } from "../useRecordingElapsed";
 import { onRecordingPage, wantTranscript } from "../recording";
 import { Button } from "@every-app/desktop-ui/components/button";
 import { clearDrafts, useCancelledStart, useFollowRecording, useStartRecording, useStopRecording } from "../actions";
-import { api, cleanError, keys } from "../api";
+import { cleanError, meOptions } from "../api";
+import { LocalCopy, useEdits, useFolders } from "../store/react";
 import { grantPermission, newNoteBlockedReason, uiPermissions } from "../settings-logic";
-import { cameBackOnline, connectionOf, gateOf, ownServerBarNotes, signInAgainOf, type Gate, type Snapshot } from "../connection";
-import { retryUnsavedJottings } from "../jottings";
+import { cameBackOnline, connectionOf, gateOf, recorderBarNotes, signInAgainOf, type Gate, type Snapshot } from "../connection";
+import { useUnsavedJottings } from "../jottings";
+import { retryUnsavedJottings } from "../unsavedJottings";
 import { installUpdate, rememberDeferred, updatePillOf } from "../update";
-import { useLevels } from "../live";
+import { liveLevels } from "../live";
 import { splashShownOf } from "../splash";
 import { useWindowAway } from "../useSplash";
-import { accountFrom, loadable } from "../map";
+import { accountFrom } from "../map";
 import { notify } from "../notice";
 import { bridge, useAppState } from "../bridge";
+import { closeGateway, onThisMac, useGatewayOpen } from "../gateway";
 
 const ONBOARDED_KEY = "everyapp.onboarded";
+/** Permissions were taken before the sign-in: speech and dictation follow it. */
+const FIRST_RUN_REST_KEY = "everyapp.firstRunRest";
 
 // Only needed when someone adds a folder: keep Base UI's dialog out of the first chunk.
 const NameDialog = lazy(() => import("../dialogs").then((m) => ({ default: m.NameDialog })));
@@ -36,24 +47,78 @@ const Palette = lazy(() => import("../Palette").then((m) => ({ default: m.Palett
 export function Root() {
   const state = useAppState();
   const [onboarded, setOnboarded] = useState(() => localStorage.getItem(ONBOARDED_KEY) === "1");
+  const [rest, setRest] = useState(() => localStorage.getItem(FIRST_RUN_REST_KEY) === "1");
   // An expired sign-in keeps the app on screen (see connection.ts); only a real sign-out leaves.
   const gateRef = useRef<Gate>("loading");
   const gate = gateOf(state, gateRef.current);
   gateRef.current = gate;
-  if (!state) return <TitleBar />;
+  const local = onThisMac(state);
+  const gatewayOpen = useGatewayOpen();
+  const recordingNow = !!state && state.recording.state !== "idle";
+  // The recording's bar and its Stop are on the app's pages, and connecting would end it.
+  const connecting = gatewayOpen && local && !recordingNow;
+  useEffect(() => {
+    if (!gatewayOpen || !local || !recordingNow) return;
+    closeGateway();
+    notify("Stop the recording first. Then connect a Gateway.");
+  }, [gatewayOpen, local, recordingNow]);
+  const place = local ? "this-mac" : state?.auth.status === "signedIn" || state?.auth.expired ? "gateway" : "none";
+  const placeBefore = useRef(place);
+  useEffect(() => {
+    // Connected: the page that asked is done. On this Mac there is no calendar, so no before-call
+    // drafts of its own: any left are a Gateway account's, and that account is gone.
+    if (local) clearDrafts();
+    else closeGateway();
+  }, [local]);
+  useEffect(() => {
+    // The Gateway's meetings just left the window: say what took their place.
+    if (place === "this-mac" && placeBefore.current === "gateway") notify("Signed out. Showing the meetings kept on this Mac.");
+    placeBefore.current = place;
+  }, [place]);
+  if (!state) return <div className="o-mac-window"><TitleBar className="w-full" /></div>;
   const finishOnboarding = () => {
     localStorage.setItem(ONBOARDED_KEY, "1");
     setOnboarded(true);
   };
   // Signed out: the Gateway first. When the Gateway hasn't got the app yet, permissions and
   // "add the app" come before the sign-in (which needs the app), all on this screen.
-  if (gate === "welcome") return <Welcome state={state} onboarded={onboarded} onPermissionsDone={finishOnboarding} />;
-  // Signed in for the first time: permissions, then straight to the home page.
-  if (!onboarded) return <FirstRun state={state} onDone={finishOnboarding} />;
+  // Before the sign-in, permissions done: the rest of first run waits for it.
+  const permissionsFirst = () => {
+    localStorage.setItem(FIRST_RUN_REST_KEY, "1");
+    setRest(true);
+    finishOnboarding();
+  };
+  const finishRest = () => {
+    localStorage.removeItem(FIRST_RUN_REST_KEY);
+    setRest(false);
+  };
+  // Signed out of a Gateway that can't be used now (its sign-in expired before the app was opened,
+  // or this build can't read it): "Not now" goes on with the library on this Mac.
+  if (gate === "welcome") {
+    return (
+      <Welcome
+        state={state}
+        onboarded={onboarded}
+        onPermissionsDone={permissionsFirst}
+        onNotNow={state.thisMac ? () => void bridge["auth:signOut"]().catch((e: unknown) => notify(cleanError(e), "error")) : undefined}
+      />
+    );
+  }
+  // The first time: permissions, speech to text, dictation, then the home page.
+  if (!onboarded) return <FirstRun state={state} optionalGateway={local} onDone={finishOnboarding} />;
+  if (rest) return <FirstRun state={state} from="speech" onDone={finishRest} />;
+  // The local copy belongs to one sign-in on one Scribe: it is made here and dropped on the way
+  // out. Signing in again (after an expiry, perhaps as someone else) starts a new, empty one. Main
+  // counts the sign-ins, so two that follow each other with no sign-out between are two as well.
   return (
     <>
-      <Layout state={state} />
-      <Splash state={state} />
+      <LocalCopy key={`${state.auth.appUrl ?? ""}|${state.auth.signIn ?? 0}`} fallback={connecting ? null : <TitleBar />}>
+        {!connecting && <Layout state={state} />}
+        <Splash state={state} />
+      </LocalCopy>
+      {/* Not inside the copy: a sign-in that couldn't be kept gives the library a new copy, and
+          this page stays as it was, with the address and why it failed. */}
+      {connecting && <Welcome state={state} onboarded onPermissionsDone={() => {}} onNotNow={closeGateway} over />}
     </>
   );
 }
@@ -111,33 +176,71 @@ function usePermissionsStep(state: AppSnapshot) {
   return { permissions, systemAudioAsked, onGrant };
 }
 
+/**
+ * The Gateway's address and its sign-in. `onNotNow`: the library on this Mac can be used instead,
+ * so the Gateway is optional. `over`: opened over the app while it uses that library ("Connect a
+ * Gateway"), which stays in use until the sign-in lands.
+ */
 function Welcome({
   state,
   onboarded,
   onPermissionsDone,
+  onNotNow,
+  over = false,
 }: {
   state: AppSnapshot;
   onboarded: boolean;
   onPermissionsDone: () => void;
+  onNotNow?: () => void;
+  over?: boolean;
 }) {
-  // Signed out: before-call drafts belong to the account that wrote them.
-  useEffect(() => clearDrafts(), []);
+  const optional = onNotNow !== undefined;
+  // Signed out: before-call drafts and cached query data belong to the account that wrote them.
+  const client = useQueryClient();
+  useEffect(() => {
+    if (over) return;
+    clearDrafts();
+    client.clear();
+  }, [client, over]);
+  // The page is left with a browser sign-in under way: that sign-in is called off with it.
+  useEffect(() => {
+    if (!over) return;
+    return () => void bridge["auth:cancelSignIn"]();
+  }, [over]);
+  // Each thing asked of this page (Continue, Check again, a token, Not now) has a number, and
+  // only the last one goes on after a wait: an address still being looked up when the person
+  // chose Not now, or when the page was left for a recording, starts no sign-in.
+  const asked = useRef(0);
+  useEffect(() => () => void asked.current++, []);
+  const notNow =
+    onNotNow &&
+    (() => {
+      asked.current++;
+      onNotNow();
+    });
   const [step, setStep] = useState<"gateway" | "permissions" | "add-app">("gateway");
-  const [address, setAddress] = useState(() => addressFrom(state.auth.appUrl));
+  const [address, setAddress] = useState(() => (over ? "" : addressFrom(state.auth.appUrl)));
+  // Over the app, main's last sign-in error may be from an earlier visit: only this one's is shown.
+  const [tried, setTried] = useState(false);
   const [missing, setMissing] = useState<Extract<Located, { kind: "missing" }> | null>(null);
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { copied, copy } = useCopyCommand();
   const grant = usePermissionsStep(state);
-  const signingIn = state.auth.status === "signingIn";
+  const signingIn = state.auth.status === "signingIn" || !!state.auth.connecting;
 
-  const signIn = (appUrl: string) => bridge["auth:signIn"](appUrl).catch((e: unknown) => setError(cleanError(e)));
+  const signIn = async (appUrl: string) => {
+    setTried(true);
+    await bridge["auth:signIn"](appUrl).catch((e: unknown) => setError(cleanError(e)));
+  };
 
   const connect = async () => {
+    const mine = ++asked.current;
     setError(null);
     setChecking(true);
     try {
       const found = await bridge["auth:locate"](address.trim());
+      if (asked.current !== mine) return;
       if (found.kind === "app") {
         setChecking(false);
         await signIn(found.appUrl);
@@ -154,10 +257,12 @@ function Welcome({
 
   const checkAgain = async () => {
     if (!missing) return;
+    const mine = ++asked.current;
     setError(null);
     setChecking(true);
     try {
       const found = await bridge["auth:locate"](missing.gatewayUrl);
+      if (asked.current !== mine) return;
       if (found.kind === "app") {
         setChecking(false);
         await signIn(found.appUrl);
@@ -171,7 +276,7 @@ function Welcome({
     }
   };
 
-  const shownError = error ?? state.auth.error ?? null;
+  const shownError = error ?? (over && !tried ? null : state.auth.error) ?? null;
   return (
     <OnboardingScreen
       step={step}
@@ -185,12 +290,17 @@ function Welcome({
       connecting={checking ? "checking" : signingIn ? "browser" : null}
       onCancelConnect={() => void bridge["auth:cancelSignIn"]()}
       error={shownError}
-      onSubmitToken={(token) =>
+      optionalGateway={optional}
+      signInAgain={optional && !over}
+      onNotNow={notNow}
+      onSubmitToken={(token) => {
+        const mine = ++asked.current;
+        setTried(true);
         void bridge["auth:locate"](address.trim())
           .then((found) => found.appUrl, () => address.trim())
-          .then((appUrl) => bridge["auth:signInWithToken"](appUrl, token))
-          .catch((e: unknown) => setError(cleanError(e)))
-      }
+          .then((appUrl) => (asked.current === mine ? bridge["auth:signInWithToken"](appUrl, token) : undefined))
+          .catch((e: unknown) => setError(cleanError(e)));
+      }}
       setupCommands={SETUP_COMMANDS}
       onCopyCommand={copy}
       copiedCommand={copied}
@@ -207,9 +317,48 @@ function Welcome({
   );
 }
 
-function FirstRun({ state, onDone }: { state: AppSnapshot; onDone: () => void }) {
+/** The first time: permissions, the speech model, then dictation (skippable), then the home
+ * page. `from` "speech": permissions were taken before the sign-in (the Gateway hadn't got the
+ * app yet). `optionalGateway`: no Gateway came first, and none is needed. */
+function FirstRun({
+  state,
+  from = "permissions",
+  optionalGateway = false,
+  onDone,
+}: {
+  state: AppSnapshot;
+  from?: "permissions" | "speech";
+  optionalGateway?: boolean;
+  onDone: () => void;
+}) {
   const grant = usePermissionsStep(state);
-  return <OnboardingScreen step="permissions" appName={SCRIBE.label} {...grant} onContinue={onDone} />;
+  const [step, setStep] = useState<"permissions" | "speech" | "dictation">(from);
+  const models = useLocalModels();
+  const accessibility = useAccessibility(step === "dictation");
+  const { set } = useDeviceSettings();
+  const finish = () => {
+    // This was the setup: Home's dictation card isn't needed.
+    localStorage.setItem(DICTATION_CARD_KEY, "1");
+    onDone();
+  };
+  const speech = speechModelProps(state, models);
+  return (
+    <OnboardingScreen
+      step={step}
+      appName={SCRIBE.label}
+      optionalGateway={optionalGateway}
+      {...grant}
+      onContinue={() => setStep("speech")}
+      speech={{
+        ...speech,
+        onContinue: () => {
+          confirmSpeech(speech);
+          setStep("dictation");
+        },
+      }}
+      dictation={dictationSetupProps({ state, models, accessibility, set, done: finish })}
+    />
+  );
 }
 
 function navFrom(pathname: string): NavTarget | null {
@@ -217,6 +366,7 @@ function navFrom(pathname: string): NavTarget | null {
   if (pathname === "/shared") return { to: "shared" };
   if (pathname === "/search") return { to: "search" };
   if (pathname === "/templates") return { to: "templates" };
+  if (pathname === "/dictation") return { to: "dictation" };
   if (pathname === "/settings") return { to: "settings" };
   const folder = /^\/folders\/([^/]+)$/.exec(pathname);
   if (folder) return { to: "folder", id: decodeURIComponent(folder[1]!) };
@@ -251,7 +401,7 @@ function ConnectionStrip({ state }: { state: Snapshot }) {
   return null;
 }
 
-/** Back online, or signed in again: refetch what failed meanwhile, the calendar included. */
+/** Back online, or signed in again: sync and refetch what failed meanwhile, the calendar included. */
 function useRefetchOnReconnect(state: Snapshot) {
   const client = useQueryClient();
   const connection = connectionOf(state);
@@ -271,11 +421,10 @@ function useRefetchOnReconnect(state: Snapshot) {
 function Layout({ state }: { state: AppSnapshot }) {
   const navigate = useNavigate();
   const router = useRouter();
-  const client = useQueryClient();
+  const edit = useEdits();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
-  const folders = useQuery({ queryKey: keys.folders, queryFn: () => api.folders().then((r) => r.folders) });
-  const me = useQuery({ queryKey: keys.me, queryFn: api.me });
-  const levels = useLevels();
+  const folders = useFolders();
+  const me = useQuery(meOptions);
   const start = useStartRecording();
   const stop = useStopRecording();
   const [adding, setAdding] = useState<Space | null>(null);
@@ -284,10 +433,12 @@ function Layout({ state }: { state: AppSnapshot }) {
   const deferredRef = useRef(false);
   deferredRef.current = rememberDeferred(deferredRef.current, state);
   const pill = updatePillOf(state, deferredRef.current);
+  const local = onThisMac(state);
   const account = accountFrom(me.data, state.auth);
   const orgName = account?.orgName ?? "Team";
 
   useRefetchOnReconnect(state);
+  useUnsavedJottings();
   const rec = state.recording;
   const onRecording = useCancelledStart();
   const followRecording = useFollowRecording();
@@ -303,6 +454,7 @@ function Layout({ state }: { state: AppSnapshot }) {
     else if (target.to === "shared") void navigate({ to: "/shared" });
     else if (target.to === "search") void navigate({ to: "/search", search: {} });
     else if (target.to === "templates") void navigate({ to: "/templates", search: {} });
+    else if (target.to === "dictation") void navigate({ to: "/dictation" });
     else if (target.to === "settings") void navigate({ to: "/settings" });
     else void navigate({ to: "/folders/$id", params: { id: target.id } });
   };
@@ -337,15 +489,14 @@ function Layout({ state }: { state: AppSnapshot }) {
                   meetingId: recordingId,
                   title: rec.title ?? "Meeting",
                   startedAt: rec.startedAt ?? new Date().toISOString(),
-                  mode: rec.mode ?? "realtime",
                   mic: rec.mic ?? "ok",
                   system: rec.system ?? "ok",
                 },
-                levels,
+                levels: liveLevels,
                 elapsedMs,
                 stopping: rec.stopping === true || rec.state === "stopping",
                 here: onRecordingPage(pathname, recordingId),
-                ...ownServerBarNotes(state),
+                ...recorderBarNotes(state),
                 onOpen: () => void navigate({ to: "/meetings/$id", params: { id: recordingId } }),
                 onTranscript: () => {
                   wantTranscript(recordingId);
@@ -358,14 +509,16 @@ function Layout({ state }: { state: AppSnapshot }) {
         sidebar={{
           current: navFrom(pathname),
           onNavigate,
-          folders: loadable(folders),
+          folders,
           orgName,
           account,
+          team: !local,
           onNewFolder: setAdding,
           onNewNote: () => void start({}),
           newNoteDisabledReason: newNoteBlockedReason(state),
           onSearch: () => setSearching(true),
           featureLabel: SCRIBE.label,
+          dictation: true,
           update: pill
             ? {
                 ...pill,
@@ -385,10 +538,11 @@ function Layout({ state }: { state: AppSnapshot }) {
         titleBar={
           deep && (
             <Button variant="ghost" size="icon-sm" aria-label="Back" onClick={() => router.history.back()}>
-              <ArrowLeft />
+              <ArrowLeftIcon />
             </Button>
           )
         }
+        bottomBar={<DictationBar />}
       >
         <Outlet />
       </AppFrame>
@@ -409,9 +563,8 @@ function Layout({ state }: { state: AppSnapshot }) {
             onSubmit={async (name) => {
               if (!adding) return;
               try {
-                const { folder } = await api.createFolder({ name, space: adding });
+                const folder = await edit.createFolder({ name, space: adding });
                 setAdding(null);
-                await client.invalidateQueries({ queryKey: keys.folders });
                 await navigate({ to: "/folders/$id", params: { id: folder.id } });
               } catch (error) {
                 notify(`Couldn't create the folder. ${cleanError(error)}`, "error");

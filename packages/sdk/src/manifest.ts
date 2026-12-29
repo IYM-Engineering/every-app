@@ -78,13 +78,22 @@ export interface EveryAppWorkerLimits {
 export interface EveryAppResources {
   readonly d1?: readonly string[];
   readonly kv?: readonly string[];
-  readonly r2?: readonly string[];
+  /** A catalog adds a JSON binding. sql provisions a bucket-scoped BASIN_TOKEN on deploy. */
+  readonly r2?: readonly (
+    | string
+    | {
+        readonly name: string;
+        readonly catalog: Record<string, never>;
+        readonly sql?: true;
+      }
+  )[];
   readonly durableObjects?: readonly EveryAppClassResource[];
   readonly workflows?: readonly EveryAppClassResource[];
   readonly hyperdrive?: readonly {
     readonly name: string;
     readonly worker?: string;
     readonly caching?: "off" | "default";
+    readonly originConnectionLimit?: number;
   }[];
   readonly queues?: readonly {
     readonly name: string;
@@ -122,6 +131,33 @@ export interface EveryAppResources {
     readonly dataset?: string;
   }[];
   readonly artifacts?: readonly { readonly name: string }[];
+  readonly pipelines?: readonly EveryAppPipeline[];
+}
+
+export interface EveryAppPipeline {
+  readonly name: string;
+  readonly bucket: string;
+  readonly namespace: string;
+  readonly table: string;
+  readonly schema: readonly {
+    readonly name: string;
+    readonly type:
+      | "string"
+      | "int32"
+      | "int64"
+      | "float32"
+      | "float64"
+      | "bool"
+      | "timestamp"
+      | "json"
+      | "binary";
+    readonly required?: boolean;
+  }[];
+  readonly rolling?: {
+    readonly intervalSeconds?: number;
+    readonly fileSizeMb?: number;
+  };
+  readonly rowGroupMb?: number;
 }
 
 /**
@@ -257,6 +293,13 @@ export interface EveryAppManifest {
   )[];
   /** Capabilities by id (`members`, `email`, `dataforseo`, …). */
   readonly capabilities?: { readonly [id: string]: EveryAppCapabilityEntry };
+  /** Calls to other apps, by app id and exact local tool name. Each tool must opt in. */
+  readonly apps?: {
+    readonly [appId: string]: {
+      readonly tools: { readonly [tool: string]: "read" | "write" };
+      readonly why: string;
+    };
+  };
   /** The app's own secrets, by name or with their need. */
   readonly secrets?: readonly (string | EveryAppSecretEntry)[];
   /** The app's plain settings: per-install values that aren't secrets. */

@@ -1,6 +1,7 @@
 import { fetchAppRelease, type AppRelease } from "@/lib/app/release";
 import { requestedGatewayUrl } from "@/lib/gateway/connect";
 import { CLI } from "@/lib/output/command";
+import { appToolFacts } from "../deploy/steps/appTools";
 import { CancelledError } from "@/lib/errors";
 import { canPromptInTerminal, confirmYesAtTerminal } from "@/lib/output/prompt";
 import { runCommand } from "@/lib/output/run";
@@ -16,6 +17,7 @@ function releaseChecked(release: AppRelease, source: string) {
     app: release.manifest.id,
     version: release.release.version,
     builtWith: release.release.cliVersion,
+    ...(release.manifest.apps ? { appTools: release.manifest.apps, facts: appToolFacts(release.manifest.apps) } : {}),
     next: [{ command: `${CLI} install ${source}`, note: "installs it" }],
   };
 }
@@ -35,22 +37,18 @@ export async function install(flags: AppDeployFlags & { "dry-run"?: boolean }, s
   let needsSetup: string | null = null;
   await runCommand(flags, async (out) => {
     const release = await fetchAppRelease(source, { out });
-    if (flags["dry-run"]) {
-      // Fetched and checked as an install would: nothing deployed.
-      try {
+    try {
+      if (flags["dry-run"]) {
+        // Fetched and checked as an install would: nothing deployed.
         const { manifest, release: built } = release;
         out.emit({
           type: "done",
           message: `This everyapp would install ${manifest.id} ${built.version} (built with everyapp ${built.cliVersion}).`,
           data: releaseChecked(release, source),
         });
-      } finally {
-        await release.cleanup();
+        return;
       }
-      return;
-    }
-    const gateway = requestedGatewayUrl(flags.gateway);
-    try {
+      const gateway = requestedGatewayUrl(flags.gateway);
       const result = await deployApp({
         cwd: process.cwd(),
         manifest: release.manifest,
@@ -62,11 +60,12 @@ export async function install(flags: AppDeployFlags & { "dry-run"?: boolean }, s
         verbose: flags.verbose,
         allowDeleteDurableObjectData: flags["allow-delete-durable-object-data"],
         allowDeleteWorkflows: flags["allow-delete-workflows"],
-        forceDns: flags["force-dns"],
         enableEmailRouting: flags["enable-email-routing"],
         replaceMx: flags["replace-mx"],
         waitForLive: !flags["no-wait"],
         registerProviders: flags["register-providers"],
+        approveAppTools: flags["approve-app-tools"],
+        allowAccountWideKey: flags["allow-account-wide-key"],
         yes: flags.yes,
         offerInstall: { yes: flags.yes },
       });

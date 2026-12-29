@@ -90,7 +90,7 @@ export interface BuiltEvent {
 
 type CapSource = "app" | "default";
 type McpAppKind = "builtin" | "remote";
-type ToolClientKind = "pat" | "session" | "dev" | "oauth" | "access";
+type ToolClientKind = "app" | "pat" | "session" | "dev" | "oauth" | "access";
 
 /** Tool names an app.tools_changed event lists, each way. */
 const TOOL_NAMES_MAX = 50;
@@ -1493,8 +1493,10 @@ export function adminPathFor(type: string): string {
   if (type.startsWith("group.")) return "/admin/groups";
   if (type.startsWith("subscription.")) return "/admin/events";
   if (type.startsWith("tool.")) return "/admin/activity";
-  if (type.startsWith("token.")) return "/admin/tokens";
-  if (type.startsWith("connection.")) return "/connections";
+  // The recipient may be reviewing another member's activity. Their own
+  // accounts, devices, agents and tokens would never show that event.
+  if (type.startsWith("connection.") || type.startsWith("token."))
+    return "/admin/activity?view=audit";
   if (type.startsWith("provider.")) return "/admin/providers";
   if (type.startsWith("app.") || type.startsWith("mcp_app.")) {
     return "/admin/apps";
@@ -1571,7 +1573,10 @@ export function eventEmailFields(type: string, data: Data): EmailField[] {
   dollarsField("Cost this month", d.cost);
   add("Month", d.month);
   add("Tool", d.tool);
-  add("AI app", str(obj(d.client).name) ?? str(obj(d.connection).clientName));
+  add(
+    type.startsWith("connection.") ? "Connection" : "AI app",
+    str(obj(d.client).name) ?? str(obj(d.connection).clientName),
+  );
   add("Risk", d.risk);
   add("Outcome", d.outcome);
   add("Tools now", d.toolCount);

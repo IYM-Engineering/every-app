@@ -12,9 +12,16 @@
  * shared by the perimeter package and the CLI without duplicated schema
  * definitions.
  */
+import {
+  catalogBindingFor,
+  catalogOf,
+  pipelineNamesFor,
+  r2BindingsOf,
+} from "@every-app/sdk/cloudflare/sentinel";
 import { z } from "zod";
 import {
   CATALOG,
+  MAX_OAUTH_SCOPES,
   canonicalScope,
   capabilityIdsOf,
   capabilitySettings,
@@ -26,12 +33,15 @@ import {
   isSettableGatewaySetting,
   RESERVED_APP_SECRET_NAMES_TEXT,
   providerIds,
+  secretEntries,
   secretNames,
   settingNames,
   settingValueProblem,
   type CapabilityLookup,
   type SettingNeedFields,
   APP_SINK_PATTERNS_MAX,
+  TOOL_NAME_PATTERN,
+  TOOL_RISKS,
   appSinkPatternProblem,
 } from "@every-app/sdk/internal";
 import {
@@ -96,6 +106,12 @@ const HyperdriveResourceSchema = z.object({
    * Cloudflare's own caching (60 s, stale for 15 s more).
    */
   caching: z.enum(["off", "default"]).optional(),
+  /**
+   * The soft limit on connections Hyperdrive opens to the database. 5 is
+   * Cloudflare's minimum; its maximum depends on the account's plan, so
+   * Cloudflare checks that. Left out, an existing config keeps its limit.
+   */
+  originConnectionLimit: z.number().int().min(5).optional(),
 });
 
 /**
@@ -424,9 +440,6 @@ const CapabilityEntryBaseSchema = z.object({
 export const CapabilityRequestSchema = CapabilityEntryBaseSchema.passthrough();
 export type CapabilityRequest = z.infer<typeof CapabilityRequestSchema>;
 
-/** The most scopes one OAuth entry lists. */
-const MAX_OAUTH_SCOPES = 40;
-
 /**
  * Keys an OAuth entry had before each app listed the provider's own
  * scopes, each with what to write instead: refused with that message
@@ -696,6 +709,8 @@ const EmailSchema = z
 /** What a dispatch-tier manifest may not declare; the hosted deploy API refuses it too (`manifestProblems`). */
 export const DISPATCH_INBOUND_PROBLEM =
   "email.inbound: apps in a dispatch namespace don't receive mail";
+export const DISPATCH_APP_TOOLS_PROBLEM =
+  "apps: only organization apps with a service binding can call other apps' tools";
 
 /**
  * Cloudflare's limits for one of the app's Workers. `cpuMs` raises the CPU
@@ -840,6 +855,25 @@ const AppIdSchema = z
     "id must be kebab-case (lowercase, digits, hyphens)",
   );
 
+/** Exact local names and risks only. Stored grants follow the same rules. */
+const AppToolGrantsSchema = z.record(
+  AppIdSchema.max(63).refine((id) => !isReservedAppId(id), "reserved app id"),
+  z.strictObject({
+    tools: z
+      .record(z.string().regex(TOOL_NAME_PATTERN), z.enum(TOOL_RISKS))
+      .refine(
+        (tools) => Object.keys(tools).length > 0,
+        "list at least one app tool",
+      ),
+    why: z
+      .string()
+      .min(1)
+      .max(200)
+      .regex(PLAIN_TEXT)
+      .regex(/\S/, "say why the app needs these tools"),
+  }),
+);
+
 /** The manifest's fields that take no lookup; {@link manifestSchemaStrict} adds the rest. */
 const MANIFEST_FIELDS = {
   /** Stable app id, kebab-case. Used in the app hostname's first DNS label. */
@@ -920,6 +954,7 @@ const MANIFEST_FIELDS = {
    * out (the default), none.
    */
   events: EventsSchema.optional(),
+  apps: AppToolGrantsSchema.optional(),
 };
 
 export const PublicRouteSchemaStrict = PublicRouteSchema.strict();
@@ -1343,6 +1378,72 @@ const SendEmailResourceSchemaStrict = SendEmailResourceSchema.extend({
     },
   );
 
+const PIPELINE_FIELD_TYPES = [
+  "string",
+  "int32",
+  "int64",
+  "float32",
+  "float64",
+  "bool",
+  "timestamp",
+  "json",
+  "binary",
+] as const;
+
+const IcebergNameSchema = z
+  .string()
+  .regex(
+    /^[a-z][a-z0-9_]{0,63}$/,
+    "Iceberg namespace and table names are lowercase letters, digits and underscores, starting with a letter, at most 64 characters",
+  );
+
+const PipelineResourceSchemaStrict = z
+  .object({
+    name: BindingNameSchema.max(
+      53,
+      "a pipeline's binding is at most 53 characters, so the pipeline named after the Worker fits Cloudflare's 128",
+    ),
+    bucket: BindingNameSchema,
+    namespace: IcebergNameSchema,
+    table: IcebergNameSchema,
+    schema: z
+      .array(
+        z
+          .object({
+            name: z
+              .string()
+              .regex(
+                /^[A-Za-z_][A-Za-z0-9_]*$/,
+                "a stream column's name is letters, digits and underscores, not starting with a digit",
+              ),
+            type: z.enum(PIPELINE_FIELD_TYPES),
+            required: z.boolean().optional(),
+          })
+          .strict(),
+      )
+      .min(1, "a pipeline's schema has at least one column"),
+    rolling: z
+      .object({
+        intervalSeconds: z
+          .number()
+          .int()
+          .min(
+            60,
+            "rolling.intervalSeconds is at least 60 (Cloudflare's minimum)",
+          )
+          .optional(),
+        fileSizeMb: z
+          .number()
+          .int()
+          .min(5, "rolling.fileSizeMb is at least 5 (Cloudflare's minimum)")
+          .optional(),
+      })
+      .strict()
+      .optional(),
+    rowGroupMb: z.number().int().positive().optional(),
+  })
+  .strict();
+
 /** Cloudflare resources the app's Workers bind, which the deploy provisions. */
 export const ResourcesSchemaStrict = z
   .object({
@@ -1353,7 +1454,24 @@ export const ResourcesSchemaStrict = z
      * `R2` is named after the app's Worker, any other binding
      * `<worker>--<binding>` ({@link bucketNameFor}).
      */
-    r2: z.array(BindingNameSchema).optional(),
+    r2: z
+      .array(
+        z.union([
+          BindingNameSchema,
+          z
+            .object({
+              name: BindingNameSchema,
+              catalog: z.object({}).strict(),
+              sql: z.literal(true).optional(),
+            })
+            .strict(),
+        ]),
+      )
+      .refine(
+        (entries) => entries.filter((e) => typeof e !== "string").length <= 1,
+        "only one Basin catalog per app",
+      )
+      .optional(),
     /**
      * Workers AI, by binding (`["AI"]`), which every one of the app's
      * Workers binds: account-wide inference billed to the account, nothing
@@ -1456,6 +1574,7 @@ export const ResourcesSchemaStrict = z
       .optional(),
     /** Vectorize indexes, by binding, which every one of the app's Workers binds. */
     vectorize: z.array(VectorizeResourceSchemaStrict).optional(),
+    pipelines: z.array(PipelineResourceSchemaStrict).optional(),
     /** AI Gateways of the app's own, by binding ({@link aiGatewayIdFor}). */
     aiGateway: z
       .array(
@@ -1554,15 +1673,16 @@ export type EveryAppManifest = z.infer<typeof ManifestSchemaStrict>;
  * A stored manifest as a row's reader takes it: what the strict schema
  * says, with unknown keys kept and value rules left out ({@link loosen}),
  * so a row registered by another everyapp still routes. Its
- * `capabilities` read as {@link CapabilityRequestSchema} does, never
+ * `capabilities` and `apps` retain their grant schemas, never
  * loosened: what they grant is read exactly. `email.inbound` that isn't a
  * boolean (the address list rows held before 2026-10-19) reads as
  * undeclared, so such a row still routes.
  */
 export const ManifestSchema = loosen(
-  ManifestSchemaStrict.omit({ capabilities: true, email: true }),
+  ManifestSchemaStrict.omit({ capabilities: true, apps: true, email: true }),
 ).extend({
   capabilities: StoredCapabilitiesSchema.optional(),
+  apps: AppToolGrantsSchema.optional(),
   email: z
     .object({ inbound: z.boolean().optional().catch(undefined) })
     .catchall(z.unknown())
@@ -1671,6 +1791,7 @@ export function validateManifest(input: unknown): Manifest {
   }
   const manifest = parsed.data;
 
+  assertOtherApps(manifest);
   for (const route of manifest.public ?? []) {
     assertPublicPathIsSafe(route.path);
   }
@@ -1679,6 +1800,16 @@ export function validateManifest(input: unknown): Manifest {
   }
   assertBearerRoutesAreSafe(manifest);
   return manifest;
+}
+
+function assertOtherApps(manifest: Manifest): void {
+  for (const id of Object.keys(manifest.apps ?? {})) {
+    if (id === manifest.id || manifest.previousIds?.includes(id)) {
+      throw new ManifestError(
+        `Invalid manifest: apps.${id}: an app cannot call its own tools`,
+      );
+    }
+  }
 }
 
 /** How a `publicAssets` pattern is named in a refusal. */
@@ -1797,6 +1928,24 @@ export function validateManifestStrict(
     );
   }
   const secrets = new Set(secretNames(manifest));
+  const catalog = catalogOf(manifest.resources?.r2);
+  if (catalog) {
+    const secret = secretEntries(manifest).find(
+      (s) => s.name === "BASIN_TOKEN",
+    );
+    if (catalog.sql || secret) {
+      if (
+        bindings.has("BASIN_TOKEN") ||
+        settingNames(manifest).includes("BASIN_TOKEN") ||
+        secret?.generate ||
+        secret?.file ||
+        secret?.feature
+      )
+        throw new ManifestError(
+          "Invalid everyapp.config: Basin needs BASIN_TOKEN as a dedicated app secret.",
+        );
+    }
+  }
   for (const name of settingNames(manifest)) {
     if (bindings.has(name)) {
       throw new ManifestError(
@@ -1815,6 +1964,7 @@ export function validateManifestStrict(
     );
   }
   assertPreviousIds(manifest);
+  assertOtherApps(manifest);
 
   for (const route of manifest.public ?? []) {
     assertPublicPathIsSafe(route.path);
@@ -1854,6 +2004,7 @@ export function validateManifestStrict(
   assertHelperWorkersAreDeclared(manifest);
   assertQueuesAreConsistent(manifest);
   assertDatabaseIsConsistent(manifest);
+  assertPipelinesAreConsistent(manifest);
   assertAiGatewayIdsFit(manifest);
   assertFeaturesAreConsistent(manifest, options.capabilities);
   return manifest;
@@ -2032,6 +2183,47 @@ function assertQueuesAreConsistent(manifest: EveryAppManifest): void {
   }
 }
 
+function assertPipelinesAreConsistent(manifest: EveryAppManifest): void {
+  const pipelines = manifest.resources?.pipelines ?? [];
+  if (pipelines.length === 0) return;
+  const catalog = catalogOf(manifest.resources?.r2);
+  const tables = new Map<string, string>();
+  const derived = new Map<string, string>();
+  for (const pipeline of pipelines) {
+    for (const name of Object.values(pipelineNamesFor("", pipeline.name))) {
+      const other = derived.get(name);
+      if (other) {
+        throw new ManifestError(
+          `Invalid everyapp.config: Pipelines ${other} and ${pipeline.name} would get the same Cloudflare name ${name.slice(2)}; rename one.`,
+        );
+      }
+      derived.set(name, pipeline.name);
+    }
+    if (pipeline.bucket !== catalog?.name) {
+      throw new ManifestError(
+        `Invalid everyapp.config: Pipeline ${pipeline.name} writes to bucket ${pipeline.bucket}, which isn't the r2 entry with a catalog; declare it as { name: "${pipeline.bucket}", catalog: {} } in resources.r2.`,
+      );
+    }
+    const columns = new Set<string>();
+    for (const { name } of pipeline.schema) {
+      if (columns.has(name)) {
+        throw new ManifestError(
+          `Invalid everyapp.config: Pipeline ${pipeline.name}'s schema has the column ${name} twice; give each column its own name.`,
+        );
+      }
+      columns.add(name);
+    }
+    const table = `${pipeline.namespace}.${pipeline.table}`;
+    const other = tables.get(table);
+    if (other) {
+      throw new ManifestError(
+        `Invalid everyapp.config: Pipelines ${other} and ${pipeline.name} both write to the table ${table}; give each its own table.`,
+      );
+    }
+    tables.set(table, pipeline.name);
+  }
+}
+
 /**
  * Postgres migrations and the database the code talks to agree, and each
  * binding name is used once among the app's storage bindings.
@@ -2049,7 +2241,10 @@ function assertDatabaseIsConsistent(manifest: EveryAppManifest): void {
   for (const name of [
     ...(manifest.resources?.d1 ?? []),
     ...(manifest.resources?.kv ?? []),
-    ...(manifest.resources?.r2 ?? []),
+    ...r2BindingsOf(manifest.resources?.r2),
+    ...(manifest.resources?.r2 ?? []).flatMap((entry) =>
+      typeof entry === "string" ? [] : [catalogBindingFor(entry.name)],
+    ),
     ...(manifest.resources?.hyperdrive ?? []).map((h) => h.name),
     ...(manifest.resources?.queues ?? []).map((q) => q.name),
     ...(manifest.resources?.ai ?? []),
@@ -2061,6 +2256,7 @@ function assertDatabaseIsConsistent(manifest: EveryAppManifest): void {
     ...(manifest.resources?.secretsStore ?? []).map((s) => s.name),
     ...(manifest.resources?.analyticsEngine ?? []).map((a) => a.name),
     ...(manifest.resources?.artifacts ?? []).map((a) => a.name),
+    ...(manifest.resources?.pipelines ?? []).map((p) => p.name),
   ]) {
     if (names.has(name)) {
       throw new ManifestError(
@@ -2082,7 +2278,10 @@ export function bindingNamesOf(
   return new Set([
     ...(manifest.resources?.d1 ?? []),
     ...(manifest.resources?.kv ?? []),
-    ...(manifest.resources?.r2 ?? []),
+    ...r2BindingsOf(manifest.resources?.r2),
+    ...(manifest.resources?.r2 ?? []).flatMap((entry) =>
+      typeof entry === "string" ? [] : [catalogBindingFor(entry.name)],
+    ),
     ...(manifest.resources?.durableObjects ?? []).map((d) => d.name),
     ...(manifest.resources?.workflows ?? []).map((w) => w.name),
     ...(manifest.resources?.hyperdrive ?? []).map((h) => h.name),
@@ -2096,6 +2295,7 @@ export function bindingNamesOf(
     ...(manifest.resources?.secretsStore ?? []).map((s) => s.name),
     ...(manifest.resources?.analyticsEngine ?? []).map((a) => a.name),
     ...(manifest.resources?.artifacts ?? []).map((a) => a.name),
+    ...(manifest.resources?.pipelines ?? []).map((p) => p.name),
     ...(manifest.workers ?? []).flatMap((w) => (w.binding ? [w.binding] : [])),
     ...(manifest.database ? ["DATABASE_PROVIDER"] : []),
     "ASSETS",
@@ -2122,12 +2322,17 @@ export function bindingNamesOf(
  * EVERY_APP_ORG_ID only, and nothing sets another.
  */
 export function manifestTierProblems(
-  manifest: Pick<Manifest, "resources" | "email" | "secrets" | "settings">,
+  manifest: Pick<
+    Manifest,
+    "resources" | "email" | "secrets" | "settings" | "apps"
+  >,
   tier: string,
 ): string[] {
   if (tier === "service_binding") return [];
   if (tier !== "dispatch") return [`apps on tier "${tier}" can't be deployed`];
   const problems: string[] = [];
+  if (Object.keys(manifest.apps ?? {}).length)
+    problems.push(DISPATCH_APP_TOOLS_PROBLEM);
   if (manifest.resources?.hyperdrive?.length) {
     problems.push(
       "resources.hyperdrive: Hyperdrive isn't available to apps in a dispatch namespace (an account holds at most 25 configs)",
@@ -2181,6 +2386,11 @@ export function manifestTierProblems(
   if (manifest.resources?.analyticsEngine?.length) {
     problems.push(
       "resources.analyticsEngine: Analytics Engine datasets aren't available to apps in a dispatch namespace (their names are account-wide and their writes bill the platform's account)",
+    );
+  }
+  if (manifest.resources?.pipelines?.length) {
+    problems.push(
+      "resources.pipelines: Pipelines aren't available to apps in a dispatch namespace (an account holds at most 20, and they write to the account's buckets)",
     );
   }
   if (manifest.resources?.artifacts?.length) {

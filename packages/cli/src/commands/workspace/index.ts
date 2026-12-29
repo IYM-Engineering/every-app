@@ -58,7 +58,7 @@ export const invite = (flags: ToolCommandFlags & { role: "member" | "admin" }, e
     done: (answer) =>
       answer["emailed"] === true
         ? `Invited ${email} as ${flags.role}: the invitation was mailed`
-        : `Invited ${email} as ${flags.role}, not mailed: ${CLI} workspace invite-link ${email} prints the link (under your Cloudflare login), or copy it from Admin → Users`,
+        : `Invited ${email} as ${flags.role}, not mailed: ${CLI} workspace invite-link ${email} prints the link (under your Cloudflare login), or copy it from Settings → Members`,
     // Not mailed: the one command that gets the link, on a line of its own.
     short: (answer) =>
       answer["emailed"] === true
@@ -66,7 +66,7 @@ export const invite = (flags: ToolCommandFlags & { role: "member" | "admin" }, e
         : {
             headline: `Invited ${email} as ${flags.role}, not mailed`,
             blocks: [commandLines("Get the link", [`${CLI} workspace invite-link ${email}`])],
-            detail: ["The command runs under your Cloudflare login. The link is also in Admin → Users."],
+            detail: ["The command runs under your Cloudflare login. The link is also in Settings → Members."],
           },
   });
 
@@ -261,6 +261,17 @@ function shownTokens(answer: JsonObject, all?: boolean): JsonObject[] {
 
 export const tokenRevoke = (flags: ToolCommandFlags, token: string) =>
   runTool(flags, { tool: "everyapp_revoke_token", args: { token }, done: () => `Revoked the token ${token}`, display: () => "" });
+
+export { appPermissions } from "./permissions";
+
+export const appPermissionRevoke = (flags: ToolCommandFlags, id: string) =>
+  runTool(flags, {
+    tool: "everyapp_revoke_app_permission",
+    args: { id },
+    done: () => `Revoked app permission ${id}`,
+    short: () => ({ headline: "Revoked app permission" }),
+    display: () => "",
+  });
 
 export const connections = (flags: ToolCommandFlags) =>
   read(flags, "everyapp_my_connections", {}, (answer) => `${rows(answer["connections"]).length} AI connections`);

@@ -7,7 +7,7 @@ Every command takes `--json`. With it, stdout is one JSON event per line, nothin
 
 ## The stream
 
-- Each line is `{ "v": 1, "ts": "<ISO time>", "type": "<type>", … }`. Nothing else is written to stdout: child processes (pnpm, builds, git) write to a log under `$TMPDIR/everyapp/`, and a failure names that log.
+- Each line is `{ "v": 1, "ts": "<ISO time>", "type": "<type>", … }`. Nothing else is written to stdout: child processes (pnpm, builds, git) write to a log in a private directory under `$TMPDIR`, and a failure names that log.
 - `--json` is read before the arguments are parsed, so an unknown command or flag is an `error` event too.
 - `--help` and `--version` print text, not events.
 - Under Bun or Node older than 22.18 the run is one `error`, `UNSUPPORTED_RUNTIME`.
@@ -45,12 +45,13 @@ On `error` and `action_required` events, `data` may carry:
 - `fix`: a remedy in words. Do it; there is no command.
 - `rerun`: the exact command to run next, `--json` kept when this run had it. Run it as it is; never rebuild it. `rerunNote` says when ("once it's done", "in a terminal").
 - `authorize: true`: `rerun` adds a flag that takes something over. Show the error to the person and ask before running it. Never add these flags on your own:
-  - `--force-dns` for `DNS_RECORD_CONFLICT`, `DNS_UNREADABLE` and `CAA_BLOCKS_ISSUANCE`;
   - `--allow-delete-durable-object-data` for `DURABLE_OBJECT_REMOVED`;
   - `--allow-delete-workflows` for `WORKFLOW_REMOVED`;
   - `--enable-email-routing` for `EMAIL_ROUTING_DISABLED`;
   - `--replace-mx` for `EMAIL_MX_ELSEWHERE`;
-  - `--yes` for `CONFIRMATION_REQUIRED`.
+  - `--trusted-project` for `deploy` to run local code in `data.cwd` (`CONFIRMATION_REQUIRED`). Offer `everyapp install <repository-url>` from outside the project for a published app.
+  - `--allow-account-wide-key` for an app's new Cloudflare Pipelines, whose key reaches every data catalog in the account (`CONFIRMATION_REQUIRED`);
+  - `--approve-app-tools <digest>` for app tool permissions, `--register-providers` for bundled providers, or `--yes` for ordinary confirmations (`CONFIRMATION_REQUIRED`).
 - `needsTerminal: true`: only a person at a terminal can run `rerun`, so it has no `--json`. Hand it over; don't add `--json`.
 - `choices`: instead of `rerun`, when the way on is one of several commands. It's an array of `{ rerun, label, … }`. Pick one with the person.
 - `url`: a page that helps. `rollbackCommand`: cf's command to put back a database this run migrated. `stack`: on `UNEXPECTED`.
@@ -74,14 +75,14 @@ On `error` and `action_required` events, `data` may carry:
 
 ## Prompts under `--json`
 
-Nothing prompts. A yes/no question is `CONFIRMATION_REQUIRED` (pass `--yes` once the person agrees). A choice is `choose_account`, or `DOMAIN_REQUIRED` for `setup` without `--domain`. A secret's value comes from `--from-env <VAR>` or stdin, never the command line (`SECRET_VALUE_REQUIRED`). `configure <app>` reads `NAME=value` lines on stdin or `--from-env`. `teardown` needs `--confirm <account id>`.
+Nothing prompts. A yes/no question is `CONFIRMATION_REQUIRED` (use the supplied `rerun` once the person agrees). A choice is `choose_account`, or `DOMAIN_REQUIRED` for `setup` without `--domain`. A secret's value comes from `--from-env <VAR>` or stdin, never the command line (`SECRET_VALUE_REQUIRED`). `configure <app>` reads `NAME=value` lines on stdin or `--from-env`. `teardown` needs `--confirm <account id>`.
 
 ## Results in `done.data`
 
 `data.durationMs` is always there. `data.next` lists what to run next: command strings, or `{ command, note }`. `data.facts` holds the labelled lines a person sees. The command's own result:
 
 - `status`: the whole report. It has `gatewayUrl`, `apps[]` (each with `status`, `publicRoutes` and `setup`), `access` (`{ on }`), `fixes[]` as `{ code, severity, message, run, note?, fix? }` ([status](/docs/agent/status)) and `next[]` as `{ code, command?, url?, note, why }`. The next-step codes are `AI_KEY`, `PROVIDER_OFFER`, `PROVIDER_KEY`, `ACCESS_OFF`, `INVITE`, `CONNECT_AI`, `CREATE_APP` and `EMAIL_UNSET`.
-- `db query`: `{ database, results: [[row, …] per statement], meta: [{ duration, changes }] }`.
+- `db query`: `{ database, results: [[row, …] per statement], meta: [{ duration, changes }] }`. When a retry replaces inline SQL with `--file -`, supply the original SQL on stdin. This keeps the query out of the error report.
 - `secret list`: names only, never values. The Gateway's names and settable names, and each app's `setup`.
 - `secret set`: `gateway.bound` lists the provider rows (a remote MCP app's `<id>-mcp` among them) whose key is now bound to their hosts.
 - `deploy`: `{ url, workerName, versionId, live, organization, publicRoutes, next }`.
@@ -114,7 +115,8 @@ Feature = { id, name, required, why?, steps: string[], capabilities: string[], p
 { id, name, required, why?, state: "off" | "incomplete" | "ready",
   steps: string[],  // Markdown, {appUrl} and {gatewayUrl} filled in
   values: [{ name, kind: "secret" | "setting", how?, set, generate, file }],
-  needs: [{ kind, id, label, set, command? }] }  // Gateway settings; command when unset: "everyapp provider add <id>"
+  needs: [{ kind, id, label, set, command? }],  // Gateway settings; command when unset: "everyapp provider add <id>"
+  oneOf?: string[] }  // the features, this one among them, of which the app needs one: ["dataforseo", "treg"]
 ```
 
 To set an app up, show the person each feature's `steps` and each value's `how`, and each Gateway setting's `why`, `hint` and `setup` guide (`https://everyapp.com/docs/agent/setup/<name>.md`). Then have the person run `everyapp configure <app>` at a terminal so values never pass through the chat. An agent that holds a value already pipes `NAME=value` lines in, or exports them and adds `--from-env` (a multi-line value such as a PEM is kept; a `file` value may be a path). Generated secrets without a `how` are made on the run; one with a `how` is made at a terminal, where it is shown once.

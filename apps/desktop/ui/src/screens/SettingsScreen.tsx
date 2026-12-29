@@ -1,72 +1,39 @@
 import { cn } from "cn";
-import {
-  AudioLines,
-  Bell,
-  CalendarDays,
-  Keyboard,
-  Mic,
-  Monitor,
-  Moon,
-  Palette,
-  PhoneIncoming,
-  PictureInPicture2,
-  Power,
-  Sun,
-  TimerOff,
-  Volume2,
-} from "lucide-react";
-import { useEffect, useId, useState } from "react";
+import { BellIcon, CalendarBlankIcon, KeyboardIcon, MicrophoneIcon, MonitorIcon, MoonIcon, PaletteIcon, PersonArmsSpreadIcon, PhoneIncomingIcon, PictureInPictureIcon, PlugsIcon, PowerIcon, SpeakerHighIcon, SunIcon, TimerIcon } from "@phosphor-icons/react";
+import { useEffect, useRef, useState } from "react";
 import type { ComponentType, ReactNode } from "react";
 import { Button } from "../components/ui/button";
-import { Input } from "../components/ui/input";
-import { Skeleton } from "../components/ui/skeleton";
 import { Switch } from "../components/ui/switch";
+import {
+  actionLabel,
+  disconnectedCopy,
+  unavailableCopy,
+} from "../lib/calendar-copy";
 import type { ThemePreference } from "../lib/theme";
 import type {
   Account,
+  CalendarDisconnected,
+  CalendarUnavailable,
   Loadable,
   PermissionKind,
   Permissions,
   PermissionStatus,
 } from "../types";
 import { Avatar } from "./AppFrame";
+import { DictationSettings, type DictationSettingsProps } from "./DictationSettings";
+import { LocalModels, type LocalModelsProps } from "./LocalModels";
 import { SelfTest, type SelfTestProps } from "./SelfTest";
-import { ROW_LEAD, ScreenBody, ScreenTitle, SectionLabel } from "./parts";
+import { useLozenge } from "../components/optic/controls";
+import { ROW_LEAD, ScreenBody, ScreenTitle } from "./parts";
 
 export type CalendarConnection =
   | { state: "connected"; email: string | null }
-  | { state: "disconnected"; reconnect: boolean }
-  | { state: "unavailable" };
+  | CalendarDisconnected
+  | CalendarUnavailable;
 
-/** Settings → Transcription → Test: the last answer from the person's own server. */
-export type TranscriptionTest =
-  | { kind: "idle" }
-  | { kind: "testing" }
-  | { kind: "ok"; ms: number }
-  | { kind: "error"; message: string };
-
-/** The person's own OpenAI-compatible transcription server. */
-export interface TranscriptionSettingsProps {
-  enabled: boolean;
-  /** The saved address and model ("" when not set). */
-  baseUrl: string;
-  model: string;
-  /** An API key is saved (it is never shown). */
-  keySaved: boolean;
-  /** Why the address just typed wasn't saved. */
-  baseUrlError?: string;
-  test: TranscriptionTest;
-  onEnabledChange?: (on: boolean) => void;
-  /** Called when a field is left or Enter is pressed, with the trimmed text. */
-  onBaseUrlChange?: (text: string) => void;
-  onModelChange?: (text: string) => void;
-  /** "" removes the saved key. */
-  onKeyChange?: (key: string) => void;
-  onTest?: () => void;
-}
-
-export const TRANSCRIPTION_HINT =
-  "With your own server, meeting audio goes only to it, never to OpenAI or to Scribe. The transcript text still goes to Scribe, and Scribe's AI model writes the notes from it. The transcript arrives every 20 to 30 seconds instead of word by word.";
+/** Settings → Speech to text: the speech models and their downloads. Meetings and dictation
+ * share the chosen one. */
+export type TranscriptionSettingsProps = LocalModelsProps;
 
 export interface SettingsScreenProps {
   account: Loadable<Account>;
@@ -79,6 +46,11 @@ export interface SettingsScreenProps {
   /** Under "Open at login", e.g. when macOS wants it approved. */
   launchAtLoginHint?: string;
   onSignOut?: () => void;
+  /**
+   * No Gateway is connected: the app keeps everything on this Mac. Given instead of an account,
+   * with the way to connect one (optional: it adds sharing, a calendar and written notes).
+   */
+  gateway?: { onConnect: () => void };
   onGrant?: (kind: PermissionKind) => void;
   /** Open that permission's pane in System Settings. */
   onOpenSystemSettings?: (kind: PermissionKind) => void;
@@ -99,9 +71,16 @@ export interface SettingsScreenProps {
   onAutoStopChange?: (on: boolean) => void;
   /** "Check microphone & Mac audio", under the permissions. */
   selfTest?: SelfTestProps;
-  /** The person's own transcription server; the section shows when given. */
+  /** Dictation (voice typing); the section shows when given. */
+  dictation?: DictationSettingsProps;
+  /** Accessibility for Every App (dictation's key and paste); the row shows when given. */
+  accessibility?: "granted" | "denied" | "unknown";
+  onOpenAccessibility?: () => void;
+  /** The speech models that turn meetings and dictation into text; the section shows when given. */
   transcription?: TranscriptionSettingsProps;
   onConnectCalendar?: () => void;
+  /** For an admin: open the Gateway page where Google is added. */
+  onOpenCalendarSetup?: () => void;
   onLaunchAtLoginChange?: (on: boolean) => void;
   onDetectCallsChange?: (on: boolean) => void;
   onThemeChange?: (theme: ThemePreference) => void;
@@ -109,153 +88,132 @@ export interface SettingsScreenProps {
 
 export function SettingsScreen(props: SettingsScreenProps) {
   return (
-    <ScreenBody>
-      <ScreenTitle>Settings</ScreenTitle>
-      <Section title="Account">
-        <AccountRow {...props} />
-      </Section>
-      <Section
-        title="Permissions"
-        hint="Scribe records only after you click record. Audio is transcribed and never stored."
-      >
-        <Permissions {...props} />
-        {props.selfTest && <SelfTest {...props.selfTest} />}
-      </Section>
-      <Section title="Calendar">
-        <CalendarRow {...props} />
-      </Section>
-      {props.transcription && (
-        <Section title="Transcription" hint={TRANSCRIPTION_HINT}>
-          <TranscriptionServer {...props.transcription} />
+    <ScreenBody width="centered" head={<ScreenTitle>Settings</ScreenTitle>}>
+      <div className="o-area-workspace o-mac-settings">
+        <Section title="Meetings">
+          <CalendarRow {...props} />
+          <Row
+            icon={PhoneIncomingIcon}
+            title="Ask to record calls"
+            detail="Scribe asks when Zoom, Meet, Teams or Slack starts a call."
+            control={<Switch aria-label="Ask to record calls" checked={props.detectCalls} onCheckedChange={(on) => props.onDetectCallsChange?.(on)} />}
+          />
+          {props.floatingRecorder !== undefined && (
+            <Row
+              icon={PictureInPictureIcon}
+              title="Floating recorder"
+              detail="A small recorder over your meeting while you record."
+              control={<Switch aria-label="Floating recorder" checked={props.floatingRecorder} onCheckedChange={(on) => props.onFloatingRecorderChange?.(on)} />}
+            />
+          )}
+          {props.autoStop !== undefined && (
+            <Row
+              icon={TimerIcon}
+              title="Stop a forgotten recording"
+              detail="Scribe asks “Still recording?” when the meeting seems over."
+              control={<Switch aria-label="Stop a forgotten recording" checked={props.autoStop} onCheckedChange={(on) => props.onAutoStopChange?.(on)} />}
+            />
+          )}
+          {props.recordShortcut !== undefined && (
+            <Row
+              icon={KeyboardIcon}
+              title={
+                <>
+                  Record shortcut <kbd className="o-kbd o-mac-kbd">⌃⌥⌘R</kbd>
+                </>
+              }
+              detail={
+                props.recordShortcut && props.recordShortcutStatus === "conflict" ? (
+                  <span className="o-mac-warn-text">Another app is using ⌃⌥⌘R. Change it there, then turn this off and on.</span>
+                ) : (
+                  "Start or stop recording from any app."
+                )
+              }
+              control={<Switch aria-label="Record shortcut" checked={props.recordShortcut} onCheckedChange={(on) => props.onRecordShortcutChange?.(on)} />}
+            />
+          )}
         </Section>
-      )}
-      <Section title="General">
-        <Row
-          icon={Power}
-          title="Open at login"
-          detail={
-            props.launchAtLoginHint ? (
-              <span className="text-warning-foreground dark:text-warning">
-                {props.launchAtLoginHint}
-              </span>
-            ) : (
-              "Keep Every App in the menu bar so calendar reminders reach you."
-            )
-          }
-          control={
-            <Switch
-              aria-label="Open at login"
-              checked={props.launchAtLogin}
-              onCheckedChange={(on) => props.onLaunchAtLoginChange?.(on)}
+        {props.dictation && (
+          <Section id="settings-dictation" title="Dictation">
+            <DictationSettings {...props.dictation} />
+          </Section>
+        )}
+        {props.transcription && (
+          <Section id="settings-speech" title="Speech to text" hint="For meetings and dictation. A model on this Mac writes down what is said. Audio never leaves it.">
+            <LocalModels {...props.transcription} />
+          </Section>
+        )}
+        <Section id="settings-permissions" title="Permissions" hint="Scribe records only after you click record. Audio is never stored.">
+          <Permissions {...props} />
+          {props.accessibility && (
+            <Row
+              icon={PersonArmsSpreadIcon}
+              title="Accessibility"
+              detail="For dictation: to hear its key and paste."
+              control={
+                <PermissionControl
+                  status={props.accessibility === "granted" ? "granted" : "undetermined"}
+                  onGrant={props.onOpenAccessibility}
+                  primary={firstGrant(props) === undefined}
+                />
+              }
             />
-          }
-        />
-        <Row
-          icon={PhoneIncoming}
-          title="Ask to record calls"
-          detail="When Zoom, Meet, Teams or Slack starts a call, Scribe asks first. It never records on its own."
-          control={
-            <Switch
-              aria-label="Ask to record calls"
-              checked={props.detectCalls}
-              onCheckedChange={(on) => props.onDetectCallsChange?.(on)}
+          )}
+          {props.selfTest && <SelfTest {...props.selfTest} />}
+        </Section>
+        <Section title="General">
+          <Row
+            icon={PowerIcon}
+            title="Open at login"
+            detail={props.launchAtLoginHint ? <span className="o-mac-warn-text">{props.launchAtLoginHint}</span> : props.gateway ? "Keeps dictation and call prompts ready." : "Keeps calendar reminders coming."}
+            control={<Switch aria-label="Open at login" checked={props.launchAtLogin} onCheckedChange={(on) => props.onLaunchAtLoginChange?.(on)} />}
+          />
+          <Row icon={PaletteIcon} title="Appearance" control={<ThemePicker value={props.theme} onChange={props.onThemeChange} />} />
+        </Section>
+        {props.gateway ? (
+          <Section id="settings-gateway" title="Every App Gateway" hint="Optional. Your meetings and dictation stay on this Mac without one.">
+            <Row
+              icon={PlugsIcon}
+              title="Not connected"
+              detail="Connect a Gateway to share meetings with your team, see your calendar, and have notes written from the transcript."
+              control={
+                <Button variant="outline" size="sm" onClick={props.gateway.onConnect}>
+                  Connect a Gateway
+                </Button>
+              }
             />
-          }
-        />
-        {props.floatingRecorder !== undefined && (
-          <Row
-            icon={PictureInPicture2}
-            title="Show the floating recorder while recording"
-            detail="A small recorder in the corner of the screen, over your meeting, whenever this window isn't in front. Hover over it to read the live transcript, click it to open the meeting, and drag it to move it."
-            control={
-              <Switch
-                aria-label="Show the floating recorder while recording"
-                checked={props.floatingRecorder}
-                onCheckedChange={(on) => props.onFloatingRecorderChange?.(on)}
-              />
-            }
-          />
+          </Section>
+        ) : (
+          <Section title="Account">
+            <AccountRow {...props} />
+          </Section>
         )}
-        {props.autoStop !== undefined && (
-          <Row
-            icon={TimerOff}
-            title="Stop a recording I forgot"
-            detail="When the other side goes quiet or the meeting is over, Scribe asks “Still recording?” and stops if nobody answers. The transcript and notes are kept."
-            control={
-              <Switch
-                aria-label="Stop a recording I forgot"
-                checked={props.autoStop}
-                onCheckedChange={(on) => props.onAutoStopChange?.(on)}
-              />
-            }
-          />
-        )}
-        {props.recordShortcut !== undefined && (
-          <Row
-            icon={Keyboard}
-            title={
-              <>
-                Record shortcut{" "}
-                <kbd className="ml-1 rounded border border-border px-1 font-sans text-[11px] font-normal text-muted-foreground">
-                  ⌃⌥⌘R
-                </kbd>
-              </>
-            }
-            detail={
-              props.recordShortcut &&
-              props.recordShortcutStatus === "conflict" ? (
-                <span className="text-warning-foreground dark:text-warning">
-                  Another app is using ⌃⌥⌘R, so Every App can't. Change it there,
-                  then turn this off and on again.
-                </span>
-              ) : (
-                "Start or stop a recording from any app."
-              )
-            }
-            control={
-              <Switch
-                aria-label="Record shortcut"
-                checked={props.recordShortcut}
-                onCheckedChange={(on) => props.onRecordShortcutChange?.(on)}
-              />
-            }
-          />
-        )}
-        <Row
-          icon={Palette}
-          title="Appearance"
-          control={
-            <ThemePicker value={props.theme} onChange={props.onThemeChange} />
-          }
-        />
-      </Section>
-      {props.version && (
-        <p className="-mt-4 text-center text-[11px] text-muted-foreground">
-          Every App {props.version}
-        </p>
-      )}
+        {props.version && <p className="o-mac-version">Every App {props.version}</p>}
+      </div>
     </ScreenBody>
   );
 }
 
 function Section({
+  id,
   title,
   hint,
   children,
 }: {
+  id?: string;
   title: string;
   hint?: string;
   children: ReactNode;
 }) {
   return (
-    <section>
-      <SectionLabel>{title}</SectionLabel>
-      <div className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-card">
-        {children}
-      </div>
-      {hint && (
-        <p className="mt-2 text-[12px] text-muted-foreground">{hint}</p>
-      )}
+    <section id={id} className="o-panel o-thick o-cast o-ws-sec">
+      <header className="o-ws-sec-head">
+        <div className="o-ws-sec-title">
+          <h2 className="o-panel-title">{title}</h2>
+          {hint && <p>{hint}</p>}
+        </div>
+      </header>
+      <div className="o-ws-sec-body">{children}</div>
     </section>
   );
 }
@@ -272,186 +230,25 @@ function Row({
   control?: ReactNode;
 }) {
   return (
-    <div className="flex min-h-12 items-center gap-3 px-4 py-2.5">
-      <span className={ROW_LEAD}>
-        {Icon && <Icon className="size-4 text-foreground/55" />}
-      </span>
-      <div className="min-w-0 flex-1">
-        <div className="text-[13px] font-medium">{title}</div>
-        {detail && (
-          <div className="text-[12px] text-muted-foreground">{detail}</div>
-        )}
+    <div className="o-ws-row o-mac-row">
+      <span className={ROW_LEAD}>{Icon && <Icon className="o-mac-row-ic" />}</span>
+      <div className="o-ws-row-text">
+        <div className="o-ws-row-label">{title}</div>
+        {detail && <div className="o-ws-row-desc">{detail}</div>}
       </div>
-      {control && <div className="shrink-0">{control}</div>}
+      {control && <div className="o-ws-row-ctl">{control}</div>}
     </div>
-  );
-}
-
-/** A text field that saves when it's left or Enter is pressed, and follows the saved value. */
-function SavedField({
-  label,
-  value,
-  placeholder,
-  type = "text",
-  error,
-  clearOnSave = false,
-  onSave,
-}: {
-  label: string;
-  value: string;
-  placeholder?: string;
-  type?: "text" | "password";
-  error?: string;
-  /** For a secret: once saved, the field empties instead of showing it. */
-  clearOnSave?: boolean;
-  onSave?: (text: string) => void;
-}) {
-  const id = useId();
-  const [draft, setDraft] = useState(value);
-  useEffect(() => setDraft(value), [value]);
-  const save = () => {
-    const text = draft.trim();
-    if (text !== value) onSave?.(text);
-    if (clearOnSave) setDraft("");
-  };
-  return (
-    <div className="flex items-start gap-3 px-4 py-2">
-      <span className={ROW_LEAD} />
-      <label
-        htmlFor={id}
-        className="w-28 shrink-0 pt-1.5 text-[13px] text-foreground/80"
-      >
-        {label}
-      </label>
-      <div className="min-w-0 flex-1">
-        <Input
-          id={id}
-          type={type}
-          value={draft}
-          placeholder={placeholder}
-          autoComplete="off"
-          autoCorrect="off"
-          autoCapitalize="off"
-          spellCheck={false}
-          aria-invalid={error ? true : undefined}
-          className="h-8 text-[13px] md:text-[13px]"
-          onChange={(e) => setDraft(e.target.value)}
-          onBlur={save}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") e.currentTarget.blur();
-          }}
-        />
-        {error && (
-          <p role="alert" className="mt-1 text-[12px] text-destructive">
-            {error}
-          </p>
-        )}
-      </div>
-    </div>
-  );
-}
-
-function TranscriptionServer(props: TranscriptionSettingsProps) {
-  const { test } = props;
-  const incomplete = !props.baseUrl || !props.model;
-  return (
-    <>
-      <Row
-        icon={AudioLines}
-        title="Use my own transcription server"
-        detail="Send meeting audio to an OpenAI-compatible server you run, such as a Whisper server on this Mac, instead of to OpenAI."
-        control={
-          <Switch
-            aria-label="Use my own transcription server"
-            checked={props.enabled}
-            onCheckedChange={(on) => props.onEnabledChange?.(on)}
-          />
-        }
-      />
-      {props.enabled && (
-        <div className="py-1.5">
-          <SavedField
-            label="Server address"
-            value={props.baseUrl}
-            placeholder="http://localhost:50060/v1"
-            error={props.baseUrlError}
-            onSave={props.onBaseUrlChange}
-          />
-          <SavedField
-            label="Model"
-            value={props.model}
-            placeholder="The model name your server expects"
-            onSave={props.onModelChange}
-          />
-          <SavedField
-            label="API key"
-            type="password"
-            value=""
-            clearOnSave
-            placeholder={
-              props.keySaved
-                ? "Saved. Type a new key to replace it"
-                : "Optional. Most local servers need none"
-            }
-            onSave={(key) => key && props.onKeyChange?.(key)}
-          />
-          <div className="flex min-h-10 items-center gap-3 px-4 py-1.5">
-            <span className={ROW_LEAD} />
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={incomplete || test.kind === "testing"}
-              onClick={props.onTest}
-            >
-              {test.kind === "testing" ? "Testing…" : "Test"}
-            </Button>
-            {props.keySaved && (
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => props.onKeyChange?.("")}
-              >
-                Remove API key
-              </Button>
-            )}
-            <p
-              role="status"
-              className={cn(
-                "min-w-0 flex-1 text-[12px]",
-                test.kind === "error"
-                  ? "text-destructive"
-                  : "text-muted-foreground",
-              )}
-            >
-              {test.kind === "ok" && (
-                <>
-                  <span className="mr-1.5 inline-block size-1.5 rounded-full bg-success align-middle" />
-                  Your server answered in {(test.ms / 1000).toFixed(1)} s.
-                </>
-              )}
-              {test.kind === "error" && test.message}
-              {test.kind === "idle" && incomplete && (
-                <span className="text-warning-foreground dark:text-warning">
-                  Add the server address and model. Until then a recording
-                  won't start.
-                </span>
-              )}
-            </p>
-          </div>
-        </div>
-      )}
-    </>
   );
 }
 
 function SkeletonRow() {
   return (
-    <div aria-busy className="flex min-h-12 items-center gap-3 px-4 py-2.5">
+    <div aria-busy className="o-ws-row o-mac-row">
       <span className={ROW_LEAD}>
-        <Skeleton className="size-4 rounded" />
+        <span className="o-ghost" style={{ width: 16, height: 16 }} />
       </span>
-      <Skeleton className="h-3.5 w-40" />
-      <Skeleton className="ml-auto h-6 w-16" />
+      <span className="o-ghost" style={{ width: 160 }} />
+      <span className="o-ghost" style={{ width: 64, height: 24 }} />
     </div>
   );
 }
@@ -463,11 +260,13 @@ function AccountRow({ account, onSignOut }: SettingsScreenProps) {
   }
   const { name, email, orgName } = account.data;
   return (
-    <div className="flex items-center gap-3 px-4 py-3">
-      <Avatar name={name} className="size-9 text-[12px]" />
-      <div className="min-w-0 flex-1">
-        <div className="truncate text-[13px] font-medium">{name}</div>
-        <div className="truncate text-[12px] text-muted-foreground">
+    <div className="o-ws-row o-mac-row o-mac-account-row">
+      <span className={ROW_LEAD}>
+        <Avatar name={name} className="o-mac-avatar-lead" />
+      </span>
+      <div className="o-ws-row-text">
+        <div className="o-ws-row-label o-mac-truncate">{name}</div>
+        <div className="o-ws-row-desc o-mac-truncate">
           {email} · {orgName}
         </div>
       </div>
@@ -491,10 +290,28 @@ export const permissionInfo: Record<
     unreadable?: boolean;
   }
 > = {
-  mic: { icon: Mic, title: "Microphone", detail: "Record your side of the conversation." },
-  systemAudio: { icon: Volume2, title: "System audio", detail: "Record meeting participants' audio.", unreadable: true },
-  notifications: { icon: Bell, title: "Notifications", detail: "Get notified before meetings." },
+  mic: {
+    icon: MicrophoneIcon,
+    title: "Microphone",
+    detail: "Record your side of the conversation.",
+  },
+  systemAudio: {
+    icon: SpeakerHighIcon,
+    title: "System audio",
+    detail: "Record meeting participants' audio.",
+    unreadable: true,
+  },
+  notifications: {
+    icon: BellIcon,
+    title: "Notifications",
+    detail: "Get notified before meetings.",
+  },
 };
+
+/** A permission's one line. `thisMac`: no Gateway, so no calendar to be reminded from. */
+export function permissionDetail(kind: PermissionKind, thisMac: boolean): string | undefined {
+  return kind === "notifications" && thisMac ? "Get asked to record when a call starts." : permissionInfo[kind].detail;
+}
 
 export function PermissionControl({
   status,
@@ -502,6 +319,7 @@ export function PermissionControl({
   onOpenSystemSettings,
   stuck = false,
   unreadable = false,
+  primary = true,
 }: {
   status: PermissionStatus;
   onGrant?: () => void;
@@ -510,13 +328,12 @@ export function PermissionControl({
   stuck?: boolean;
   /** macOS can't report it, so don't claim it's off: just open its pane. */
   unreadable?: boolean;
+  /** Grant is the view's one primary: false for every missing permission after the first. */
+  primary?: boolean;
 }) {
   if (status === "granted") {
     return (
-      <span className="inline-flex items-center gap-1.5 text-[12px] text-muted-foreground">
-        <span className="size-1.5 rounded-full bg-success" />
-        Allowed
-      </span>
+      <span className="o-mac-state">Allowed</span>
     );
   }
   if (unreadable && status !== "denied" && onOpenSystemSettings) {
@@ -536,11 +353,11 @@ export function PermissionControl({
   return (
     <span className="inline-flex items-center gap-3">
       {status === "denied" && (
-        <span className="text-[12px] text-destructive">Blocked</span>
+        <span className="o-mac-blocked">Blocked</span>
       )}
       <Button
         size="sm"
-        variant={status === "denied" ? "outline" : "default"}
+        variant={status === "denied" || !primary ? "outline" : "default"}
         onClick={onGrant}
       >
         {status === "denied" ? "Open Settings" : "Grant"}
@@ -549,12 +366,18 @@ export function PermissionControl({
   );
 }
 
-function Permissions({
-  permissions,
-  onGrant,
-  onOpenSystemSettings,
-  permissionHints,
-}: SettingsScreenProps) {
+/** The first permission row whose control is Grant (the one primary), if any. */
+function firstGrant({ permissions, permissionHints }: SettingsScreenProps): PermissionKind | undefined {
+  if (permissions.status !== "ready") return undefined;
+  return (Object.keys(permissionInfo) as PermissionKind[]).find((kind) => {
+    const status = permissions.data[kind];
+    return status !== "granted" && status !== "denied" && !permissionHints?.[kind] && !permissionInfo[kind].unreadable;
+  });
+}
+
+function Permissions(props: SettingsScreenProps) {
+  const { permissions, onGrant, onOpenSystemSettings, permissionHints } = props;
+  const primaryKind = firstGrant(props);
   if (permissions.status === "loading") {
     return (
       <>
@@ -573,6 +396,7 @@ function Permissions({
     <>
       {(Object.keys(permissionInfo) as PermissionKind[]).map((kind) => {
         const info = permissionInfo[kind];
+        const detail = permissionDetail(kind, !!props.gateway);
         return (
           <Row
             key={kind}
@@ -582,16 +406,13 @@ function Permissions({
               permissionHints?.[kind] &&
               permissions.data[kind] !== "granted" ? (
                 <>
-                  {info.detail}
-                  <span
-                    role="status"
-                    className="mt-0.5 block text-warning-foreground dark:text-warning"
-                  >
+                  {detail}
+                  <span role="status" className="o-mac-warn-text o-mac-block">
                     {permissionHints[kind]}
                   </span>
                 </>
               ) : (
-                info.detail
+                detail
               )
             }
             control={
@@ -601,6 +422,7 @@ function Permissions({
                 onOpenSystemSettings={() => onOpenSystemSettings?.(kind)}
                 stuck={!!permissionHints?.[kind]}
                 unreadable={info.unreadable}
+                primary={kind === primaryKind}
               />
             }
           />
@@ -610,55 +432,67 @@ function Permissions({
   );
 }
 
-function CalendarRow({ calendar, onConnectCalendar }: SettingsScreenProps) {
+function CalendarRow({
+  calendar,
+  onConnectCalendar,
+  onOpenCalendarSetup,
+  gateway,
+}: SettingsScreenProps) {
+  // With no Gateway there is no calendar to connect, and the Gateway section below says so.
+  if (gateway) return null;
   if (calendar.status === "loading") return <SkeletonRow />;
   if (calendar.status === "error") {
     return (
       <Row
-        icon={CalendarDays}
+        icon={CalendarBlankIcon}
         title="Google Calendar"
         detail={calendar.message}
       />
     );
   }
   const data = calendar.data;
-  if (data.state === "unavailable") {
-    return (
-      <Row
-        icon={CalendarDays}
-        title="Google Calendar"
-        detail="Not set up on this workspace. An admin adds Google to the Every App Gateway."
-      />
-    );
-  }
   if (data.state === "connected") {
     return (
       <Row
-        icon={CalendarDays}
+        icon={CalendarBlankIcon}
         title="Google Calendar"
         detail={data.email ? `Connected as ${data.email}` : "Connected"}
         control={
-          <span className="inline-flex items-center gap-1.5 text-[12px] text-muted-foreground">
-            <span className="size-1.5 rounded-full bg-success" />
-            Connected
-          </span>
+          <span className="o-mac-state">Connected</span>
         }
       />
     );
   }
+  const copy =
+    data.state === "unavailable"
+      ? unavailableCopy(data.reason, data.help)
+      : disconnectedCopy(
+          data,
+          "See upcoming meetings and get a reminder before each one.",
+        );
+  const run = copy.action === "setup" ? onOpenCalendarSetup : onConnectCalendar;
   return (
     <Row
-      icon={CalendarDays}
+      icon={CalendarBlankIcon}
       title="Google Calendar"
       detail={
-        data.reconnect
-          ? "The connection expired. Reconnect to see upcoming meetings."
-          : "See upcoming meetings and get a reminder before each one."
+        <span role="status">
+          {copy.text}
+          {copy.detail && (
+            <span className="o-mac-block o-mac-detail">{copy.detail}</span>
+          )}
+        </span>
       }
       control={
-        <Button size="sm" onClick={onConnectCalendar}>
-          {data.reconnect ? "Reconnect" : "Connect"}
-        </Button>
+        copy.action &&
+        run && (
+          // Outline: on Settings, Grant (a missing permission) is the one
+          // primary, so the calendar's action stays secondary beside it.
+          <Button size="sm" variant="outline" onClick={run}>
+            {copy.waiting && <span className="o-spin o-xs" aria-hidden />}
+            {actionLabel(copy.action, true)}
+          </Button>
+        )
       }
     />
   );
@@ -669,9 +503,9 @@ const themes: {
   label: string;
   icon: ComponentType<{ className?: string }>;
 }[] = [
-  { value: "system", label: "System", icon: Monitor },
-  { value: "light", label: "Light", icon: Sun },
-  { value: "dark", label: "Dark", icon: Moon },
+  { value: "system", label: "System", icon: MonitorIcon },
+  { value: "light", label: "Light", icon: SunIcon },
+  { value: "dark", label: "Dark", icon: MoonIcon },
 ];
 
 function ThemePicker({
@@ -681,27 +515,28 @@ function ThemePicker({
   value: ThemePreference;
   onChange?: (theme: ThemePreference) => void;
 }) {
+  // Optic's segmented control: a well with a glass lozenge under the choice.
+  const box = useRef<HTMLDivElement>(null);
+  const lz = useRef<HTMLSpanElement>(null);
+  useLozenge(box, lz, value);
   return (
     <div
+      ref={box}
       role="radiogroup"
       aria-label="Appearance"
-      className="inline-flex rounded-lg bg-foreground/[0.06] p-0.5"
+      className="o-seg o-sm o-mac-theme"
     >
+      <span ref={lz} className="o-lz o-thick o-cast" aria-hidden />
       {themes.map((theme) => (
         <button
           key={theme.value}
           type="button"
           role="radio"
           aria-checked={value === theme.value}
+          data-lz-on={value === theme.value ? "" : undefined}
           onClick={() => onChange?.(theme.value)}
-          className={cn(
-            "inline-flex h-6 items-center gap-1.5 rounded-md px-2.5 text-[12px] transition-colors",
-            value === theme.value
-              ? "bg-card font-medium text-foreground shadow-xs"
-              : "text-foreground/60 hover:text-foreground",
-          )}
         >
-          <theme.icon className="size-3" />
+          <theme.icon aria-hidden />
           {theme.label}
         </button>
       ))}
